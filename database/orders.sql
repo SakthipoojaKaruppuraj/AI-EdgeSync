@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS orders (
     total NUMERIC(12,2) NOT NULL DEFAULT 0,
     currency VARCHAR(10) DEFAULT 'INR',
     status VARCHAR(50) NOT NULL DEFAULT 'Order Placed',
+    packing_started_at TIMESTAMP,
+    dispatched_at TIMESTAMP,
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );

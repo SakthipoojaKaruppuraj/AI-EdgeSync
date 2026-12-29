@@ -26,50 +26,70 @@ export default function TaskNegotiationView({
 }) {
   const [selectedTaskId, setSelectedTaskId] = useState('');
   const [flowStep, setFlowStep] = useState(1);
-  const [bids, setBids] = useState([]);
-  const [loadingBids, setLoadingBids] = useState(false);
+  const [bidsState, setBidsState] = useState({
+    taskId: '',
+    bids: [],
+    error: '',
+  });
+  const [bidsRefreshTick, setBidsRefreshTick] = useState(0);
   const [negotiating, setNegotiating] = useState(false);
-  const [error, setError] = useState('');
+  const [actionError, setActionError] = useState('');
 
   const selectedTask =
     tasks.find((task) => String(task.taskId) === String(selectedTaskId)) ||
     tasks[0];
 
-  useEffect(() => {
-    if (tasks.length > 0 && !selectedTaskId) {
-      setSelectedTaskId(String(tasks[0].taskId));
-    }
-  }, [tasks, selectedTaskId]);
+  const activeTaskId = selectedTask ? String(selectedTask.taskId) : '';
+  const bids = useMemo(
+    () => (activeTaskId && bidsState.taskId === activeTaskId ? bidsState.bids : []),
+    [activeTaskId, bidsState]
+  );
+  const loadingBids = Boolean(activeTaskId) && bidsState.taskId !== activeTaskId;
+  const error = actionError || (bidsState.taskId === activeTaskId ? bidsState.error : '');
 
   const loadBids = useCallback(async (taskId) => {
-    if (!taskId) {
-      setBids([]);
-      return;
-    }
-
-    setLoadingBids(true);
-    setError('');
+    if (!taskId) return;
 
     try {
       const result = await fetchAmrBids(taskId);
-      setBids(result?.bids || []);
+      setBidsState({
+        taskId: String(taskId),
+        bids: result?.bids || [],
+        error: '',
+      });
     } catch (err) {
-      setBids([]);
-      setError(err.message || 'Unable to load backend bids.');
-    } finally {
-      setLoadingBids(false);
+      setBidsState({
+        taskId: String(taskId),
+        bids: [],
+        error: err.message || 'Unable to load backend bids.',
+      });
     }
   }, []);
 
   useEffect(() => {
-    if (!selectedTask) {
-      setBids([]);
-      return;
-    }
+    if (!activeTaskId) return;
+    const controller = new AbortController();
 
-    loadBids(selectedTask.taskId);
-    setFlowStep(selectedTask.status === 'Assigned' ? 6 : 1);
-  }, [selectedTask?.taskId, loadBids]);
+    fetchAmrBids(activeTaskId, { signal: controller.signal })
+      .then((result) => {
+        setBidsState({
+          taskId: activeTaskId,
+          bids: result?.bids || [],
+          error: '',
+        });
+      })
+      .catch((err) => {
+        if (err.name !== 'AbortError') {
+          setBidsState({
+            taskId: activeTaskId,
+            bids: [],
+            error: err.message || 'Unable to load backend bids.',
+          });
+        }
+      });
+
+    return () => controller.abort();
+  }, [activeTaskId, bidsRefreshTick]);
 
   const proposals = useMemo(() => {
     return bids
@@ -102,24 +122,25 @@ export default function TaskNegotiationView({
 
   const handleSelectTask = (task) => {
     setSelectedTaskId(String(task.taskId));
-    setError('');
+    setActionError('');
+    setFlowStep(task.status === 'Assigned' ? 6 : 1);
   };
 
   const handleNegotiate = async () => {
     if (!selectedTask || selectedTask.status !== 'Pending') return;
 
     if (eligibleAmrs.length === 0) {
-      setError('No eligible Idle AMR is currently available.');
+      setActionError('No eligible Idle AMR is currently available.');
       return;
     }
 
     if (!onAssignTaskToAmr) {
-      setError('Backend negotiation handler is unavailable.');
+      setActionError('Backend negotiation handler is unavailable.');
       return;
     }
 
     setNegotiating(true);
-    setError('');
+    setActionError('');
     setFlowStep(2);
 
     try {
@@ -132,7 +153,7 @@ export default function TaskNegotiationView({
       await loadBids(selectedTask.taskId);
       setFlowStep(6);
     } catch (err) {
-      setError(err.message || 'AMR negotiation failed.');
+      setActionError(err.message || 'AMR negotiation failed.');
       setFlowStep(1);
     } finally {
       setNegotiating(false);
@@ -362,7 +383,7 @@ export default function TaskNegotiationView({
             <button
               type="button"
               className="wh-btn wh-btn-outline wh-btn-sm"
-              onClick={() => loadBids(selectedTask.taskId)}
+              onClick={() => setBidsRefreshTick((t) => t + 1)}
               disabled={loadingBids}
             >
               <RotateCcw size={13} />

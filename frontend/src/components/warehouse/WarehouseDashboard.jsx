@@ -1,5 +1,5 @@
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   INITIAL_ACTIVITY_TIMELINE,
@@ -14,7 +14,9 @@ import {
   fetchPickingTasks,
   fetchAmrs,
   negotiateAmrTask,
+  simulateAmrMovement,
   simulateAmrFailure,
+  updateOrderStatus,
 } from '../../services/api';
 
 import { useWarehouseSocket } from '../../services/warehouseSocket';
@@ -46,7 +48,13 @@ const SECTION_TITLES = {
 };
 
 // Convert database orders into the format expected by the dashboard.
-function mapOrder(order) {
+function mapOrder(order, mappedTasks = []) {
+  const linkedTask = mappedTasks.find(
+    (task) =>
+      task.orderDatabaseId === order.id ||
+      (order.order_number && task.orderId === order.order_number)
+  );
+
   return {
     orderId: order.order_number || `ORD-${order.id}`,
     databaseId: order.id,
@@ -54,16 +62,23 @@ function mapOrder(order) {
     customerEmail: order.customer_email || '',
     customerPhone: order.customer_phone || '',
     deliveryAddress: order.delivery_address || order.address || '',
-    product: order.product_title || 'Order Items',
+    product: order.product_title || linkedTask?.product || 'Order Items',
     productId: order.product_id || '',
     quantity: Number(order.total_quantity || order.quantity || 0),
     orderDate: order.created_at || order.order_date || new Date().toISOString(),
     status: order.status || 'Order Placed',
-    assignedAmr: order.assigned_robot || '',
+    packingStartedAt: order.packing_started_at || null,
+    dispatchedAt: order.dispatched_at || null,
+    assignedAmr: linkedTask?.assignedAmr || order.assigned_robot || '',
+    pickingTaskId: linkedTask?.databaseId || null,
+    pickingTaskNumber: order.task_number || linkedTask?.taskNumber || '',
+    pickingTaskStatus: order.picking_task_status || linkedTask?.status || '',
     priority: 'Normal',
     zone: 'Warehouse',
     batchCode: '',
-    totalValue: Number(order.total_amount || order.total_price || 0),
+    totalValue: Number(
+      order.total ?? order.total_amount ?? order.total_price ?? 0
+    ),
   };
 }
 
@@ -104,9 +119,34 @@ function mapBatch(batch) {
   };
 }
 
-function mapAmr(robot, tasks) {
-  const assignedTask = tasks.find(
-    (task) => task.assigned_robot === robot.robot_code
+function mapTask(task) {
+  const numericId = Number(task.id || 0);
+  return {
+    taskId: String(task.id),
+    databaseId: task.id,
+    taskNumber: task.task_number || `PICK-${task.id}`,
+    orderId: task.order_number || `ORD-${task.order_id}`,
+    orderDatabaseId: task.order_id,
+    orderStatus: task.order_status || '',
+    product: task.product_title || 'Picking Task',
+    pickupZone: 'Warehouse',
+    destinationPos: {
+      x: (numericId % 10) + 1,
+      y: (numericId % 8) + 1,
+    },
+    priority: 'Normal',
+    estimatedPayloadKg: 0,
+    createdAt: task.created_at,
+    status: task.status,
+    assignedAmr: task.assigned_robot || '',
+  };
+}
+
+function mapAmr(robot, mappedTasks = []) {
+  const activeTask = mappedTasks.find(
+    (task) =>
+      task.assignedAmr === robot.robot_code &&
+      ['Assigned', 'In Progress'].includes(task.status)
   );
 
   return {
@@ -118,33 +158,23 @@ function mapAmr(robot, tasks) {
       x: Number(robot.position_x || 0),
       y: Number(robot.position_y || 0),
     },
-    destination: {
-      x: Number(robot.position_x || 0),
-      y: Number(robot.position_y || 0),
-    },
-    assignedTask: assignedTask?.task_number || '',
-    targetZone: 'Warehouse',
+    destination: activeTask
+      ? activeTask.destinationPos
+      : {
+          x: Number(robot.position_x || 0),
+          y: Number(robot.position_y || 0),
+        },
+    assignedTask: activeTask ? activeTask.taskNumber : '',
+    assignedTaskId: activeTask ? activeTask.databaseId : null,
+    assignedTaskStatus: activeTask ? activeTask.status : '',
+    assignedOrderId: activeTask ? activeTask.orderId : '',
+    assignedOrderDatabaseId: activeTask ? activeTask.orderDatabaseId : null,
+    targetZone: activeTask ? activeTask.pickupZone : 'Staging Bay',
     workload: Number(robot.workload || 0),
     reliability: Number(robot.reliability || 0),
     distanceTravelled: 0,
     speedMps: 0,
     firmware: '—',
-  };
-}
-
-function mapTask(task) {
-  return {
-    taskId: String(task.id),
-    databaseId: task.id,
-    orderId: task.order_number || `ORD-${task.order_id}`,
-    product: task.product_title || 'Picking Task',
-    pickupZone: 'Warehouse',
-    destinationPos: { x: 0, y: 0 },
-    priority: 'Normal',
-    estimatedPayloadKg: 0,
-    createdAt: task.created_at,
-    status: task.status,
-    assignedAmr: task.assigned_robot || '',
   };
 }
 
@@ -167,6 +197,10 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
 
   const [dataSource, setDataSource] = useState('connecting');
   const [refreshError, setRefreshError] = useState('');
+
+  const latestTasksRef = useRef([]);
+  const isRefreshingRef = useRef(false);
+  const queuedRefreshRef = useRef(false);
 
   const [settings, setSettings] = useState({
     expiryWarningDays: 30,
@@ -202,66 +236,82 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
     []
   );
 
-  // Fetch actual warehouse records from the backend.
+  // Fetch actual warehouse records from the backend (coalesces concurrent refreshes).
   const refreshWarehouseData = useCallback(async () => {
+    if (isRefreshingRef.current) {
+      queuedRefreshRef.current = true;
+      return;
+    }
+
+    isRefreshingRef.current = true;
+
     try {
-      const results = await Promise.allSettled([
-        fetchWarehouseOrders(),
-        fetchInventory(),
-        fetchInventoryBatches(),
-        fetchPickingTasks(),
-        fetchAmrs(),
-      ]);
+      do {
+        queuedRefreshRef.current = false;
 
-      const [
-        orderResult,
-        inventoryResult,
-        batchResult,
-        taskResult,
-        amrResult,
-      ] = results;
+        const results = await Promise.allSettled([
+          fetchWarehouseOrders(),
+          fetchInventory(),
+          fetchInventoryBatches(),
+          fetchPickingTasks(),
+          fetchAmrs(),
+        ]);
 
-      const failedRequests = results.filter(
-        (result) => result.status === 'rejected'
-      );
+        const [
+          orderResult,
+          inventoryResult,
+          batchResult,
+          taskResult,
+          amrResult,
+        ] = results;
 
-      if (orderResult.status === 'fulfilled') {
-        setOrders(orderResult.value.map(mapOrder));
-      }
-
-      if (inventoryResult.status === 'fulfilled') {
-        setInventory(inventoryResult.value.map(mapInventory));
-      }
-
-      if (batchResult.status === 'fulfilled') {
-        setBatches(batchResult.value.map(mapBatch));
-      }
-
-      let currentTasks = tasks;
-
-      if (taskResult.status === 'fulfilled') {
-        currentTasks = taskResult.value.map(mapTask);
-        setTasks(currentTasks);
-      }
-
-      if (amrResult.status === 'fulfilled') {
-        setAmrs(
-          amrResult.value.map((robot) => mapAmr(robot, currentTasks))
+        const failedRequests = results.filter(
+          (result) => result.status === 'rejected'
         );
-      }
 
-      if (failedRequests.length === 0) {
-        setDataSource('live');
-        setRefreshError('');
-      } else {
-        setDataSource('partial');
-        setRefreshError(
-          `${failedRequests.length} warehouse API request(s) failed.`
-        );
-      }
+        let currentTasks = latestTasksRef.current;
+
+        if (taskResult.status === 'fulfilled') {
+          currentTasks = taskResult.value.map(mapTask);
+          latestTasksRef.current = currentTasks;
+          setTasks(currentTasks);
+        }
+
+        if (orderResult.status === 'fulfilled') {
+          setOrders(
+            orderResult.value.map((order) => mapOrder(order, currentTasks))
+          );
+        }
+
+        if (inventoryResult.status === 'fulfilled') {
+          setInventory(inventoryResult.value.map(mapInventory));
+        }
+
+        if (batchResult.status === 'fulfilled') {
+          setBatches(batchResult.value.map(mapBatch));
+        }
+
+        if (amrResult.status === 'fulfilled') {
+          setAmrs(
+            amrResult.value.map((robot) => mapAmr(robot, currentTasks))
+          );
+        }
+
+        if (failedRequests.length === 0) {
+          setDataSource('live');
+          setRefreshError('');
+        } else {
+          setDataSource('partial');
+          setRefreshError(
+            `${failedRequests.length} warehouse API request(s) failed.`
+          );
+        }
+      } while (queuedRefreshRef.current);
     } catch (error) {
       setDataSource('disconnected');
       setRefreshError(error.message || 'Unable to load warehouse data.');
+    } finally {
+      isRefreshingRef.current = false;
     }
   }, []);
 
@@ -271,14 +321,27 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
   }, [refreshWarehouseData]);
 
   // Socket.IO events trigger a fresh read from the backend.
-  const handleOrderUpdated = useCallback(() => {
-    refreshWarehouseData();
-    pushActivityAndAlert(
-      'Order Updated',
-      'A backend order update was received.',
-      'blue'
-    );
-  }, [refreshWarehouseData, pushActivityAndAlert]);
+  const handleOrderUpdated = useCallback(
+    (updatedOrder) => {
+      refreshWarehouseData();
+      const orderNum = updatedOrder?.order_number || updatedOrder?.orderId;
+      const nextStatus = updatedOrder?.status;
+      pushActivityAndAlert(
+        orderNum && nextStatus
+          ? `Order ${orderNum} → ${nextStatus}`
+          : 'Order Updated',
+        orderNum && nextStatus
+          ? `Live Socket.IO update: order status changed to ${nextStatus}.`
+          : 'A backend order update was received.',
+        nextStatus === 'Dispatched'
+          ? 'green'
+          : nextStatus === 'Packing'
+            ? 'cyan'
+            : 'blue'
+      );
+    },
+    [refreshWarehouseData, pushActivityAndAlert]
+  );
 
   const handleAmrAssigned = useCallback(() => {
     refreshWarehouseData();
@@ -293,9 +356,19 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
     refreshWarehouseData();
   }, [refreshWarehouseData]);
 
-  const handleAmrMovement = useCallback(() => {
-    refreshWarehouseData();
-  }, [refreshWarehouseData]);
+  const handleAmrMovement = useCallback(
+    (movement) => {
+      refreshWarehouseData();
+      if (movement?.robotCode) {
+        pushActivityAndAlert(
+          `${movement.robotCode} Movement Synced`,
+          `Moved to (${movement.to?.x ?? '—'}, ${movement.to?.y ?? '—'}), Battery ${movement.remainingBattery ?? '—'}%, Status: ${movement.status || 'Picking'}.`,
+          'cyan'
+        );
+      }
+    },
+    [refreshWarehouseData, pushActivityAndAlert]
+  );
 
   const handleAmrNegotiation = useCallback(() => {
     refreshWarehouseData();
@@ -314,16 +387,6 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
     onAmrNegotiation: handleAmrNegotiation,
   });
 
-  // Manual order editing is disabled until a matching backend operation exists.
-  const handleUpdateOrder = useCallback(() => {
-    pushActivityAndAlert(
-      'Order Editing Unavailable',
-      'Order changes must be performed through supported backend operations.',
-      'orange',
-      'warning'
-    );
-  }, [pushActivityAndAlert]);
-
   // Restocking is disabled because no stock-receiving endpoint exists yet.
   const handleRestockProduct = useCallback(() => {
     pushActivityAndAlert(
@@ -334,10 +397,128 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
     );
   }, [pushActivityAndAlert]);
 
-  // Do not fabricate AMR state changes in the frontend.
-  const handleUpdateAmrState = useCallback(() => {
-    refreshWarehouseData();
-  }, [refreshWarehouseData]);
+  // Stage 1: Simulate AMR movement to picking location via backend API.
+  const handleSimulateMovement = useCallback(
+    async (robotCode) => {
+      try {
+        const result = await simulateAmrMovement(robotCode);
+        await refreshWarehouseData();
+
+        const movement = result?.movement;
+        pushActivityAndAlert(
+          `${robotCode} Arrived at Picking Location`,
+          movement
+            ? `Coordinates (${movement.to?.x}, ${movement.to?.y}), Battery ${movement.remainingBattery}%, Task ${movement.taskNumber} In Progress.`
+            : `${robotCode} moved to picking station.`,
+          'cyan'
+        );
+
+        return result;
+      } catch (error) {
+        pushActivityAndAlert(
+          `${robotCode} Movement Failed`,
+          error.message,
+          'red',
+          'critical'
+        );
+        throw error;
+      }
+    },
+    [refreshWarehouseData, pushActivityAndAlert]
+  );
+
+  // Stage 1: Complete picking and deduct batch + product inventory via backend API.
+  const handleCompletePicking = useCallback(
+    async (orderIdentifier) => {
+      try {
+        const result = await updateOrderStatus(
+          orderIdentifier,
+          'Picking Completed'
+        );
+        await refreshWarehouseData();
+
+        const updatedNumber =
+          result?.order?.order_number || String(orderIdentifier);
+
+        pushActivityAndAlert(
+          `Picking Completed — ${updatedNumber}`,
+          'Batch & product stock deducted and assigned AMR released to Idle.',
+          'green'
+        );
+
+        return result;
+      } catch (error) {
+        pushActivityAndAlert(
+          `Picking Completion Failed (${orderIdentifier})`,
+          error.message,
+          'red',
+          'critical'
+        );
+        throw error;
+      }
+    },
+    [refreshWarehouseData, pushActivityAndAlert]
+  );
+
+  // Stage 2: Start Packing (Picking Completed -> Packing)
+  const handleStartPacking = useCallback(
+    async (orderIdentifier) => {
+      try {
+        const result = await updateOrderStatus(orderIdentifier, 'Packing');
+        await refreshWarehouseData();
+
+        const updatedNumber =
+          result?.order?.order_number || String(orderIdentifier);
+
+        pushActivityAndAlert(
+          `Packing Started — ${updatedNumber}`,
+          'Order entered the Packing stage.',
+          'cyan'
+        );
+
+        return result;
+      } catch (error) {
+        pushActivityAndAlert(
+          `Start Packing Failed (${orderIdentifier})`,
+          error.message,
+          'red',
+          'critical'
+        );
+        throw error;
+      }
+    },
+    [refreshWarehouseData, pushActivityAndAlert]
+  );
+
+  // Stage 2: Complete Packing / Dispatch (Packing -> Dispatched)
+  const handleDispatchOrder = useCallback(
+    async (orderIdentifier) => {
+      try {
+        const result = await updateOrderStatus(orderIdentifier, 'Dispatched');
+        await refreshWarehouseData();
+
+        const updatedNumber =
+          result?.order?.order_number || String(orderIdentifier);
+
+        pushActivityAndAlert(
+          `Order Dispatched — ${updatedNumber}`,
+          'Packing completed and order dispatched from warehouse.',
+          'green'
+        );
+
+        return result;
+      } catch (error) {
+        pushActivityAndAlert(
+          `Dispatch Failed (${orderIdentifier})`,
+          error.message,
+          'red',
+          'critical'
+        );
+        throw error;
+      }
+    },
+    [refreshWarehouseData, pushActivityAndAlert]
+  );
 
   // Real backend task negotiation.
   const handleAssignTaskToAmr = useCallback(
@@ -564,9 +745,10 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
           {activeSection === 'orders' && (
             <LiveOrdersView
               orders={orders}
-              amrs={amrs}
               globalSearch={globalSearch}
-              onUpdateOrder={handleUpdateOrder}
+              onCompletePicking={handleCompletePicking}
+              onStartPacking={handleStartPacking}
+              onDispatchOrder={handleDispatchOrder}
             />
           )}
 
@@ -589,7 +771,8 @@ export default function WarehouseDashboard({ onSwitchToStorefront }) {
           {activeSection === 'fleet' && (
             <AmrFleetView
               amrs={amrs}
-              onUpdateAmrState={handleUpdateAmrState}
+              onSimulateMovement={handleSimulateMovement}
+              onCompletePicking={handleCompletePicking}
             />
           )}
 

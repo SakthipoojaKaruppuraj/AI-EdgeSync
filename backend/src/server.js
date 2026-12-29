@@ -507,6 +507,114 @@ app.post('/api/orders', async (req, res) => {
 });
 
 // --------------------------------------------------
+// CUSTOMER READ-ONLY ORDER TRACKING
+// --------------------------------------------------
+
+app.get('/api/orders/track/:orderNumber', async (req, res) => {
+  try {
+    const rawOrderId = String(req.params.orderNumber || '').trim();
+
+    // Validate Order ID format (prevent sequential integer enumeration)
+    if (!/^ORD-[A-Z0-9-]+$/i.test(rawOrderId)) {
+      return res.status(400).json({
+        error: 'Please enter a valid Order ID (e.g., ORD-1798536325862-8DB26847).',
+      });
+    }
+
+    const orderResult = await pool.query(
+      `SELECT
+          o.id,
+          o.order_number,
+          o.subtotal,
+          o.shipping_fee,
+          o.total,
+          o.currency,
+          o.status,
+          o.packing_started_at,
+          o.dispatched_at,
+          o.created_at,
+          o.updated_at,
+          c.name AS customer_name,
+          pt.id AS picking_task_id,
+          pt.task_number AS picking_task_number,
+          pt.status AS picking_task_status,
+          pt.assigned_robot AS assigned_amr,
+          pt.updated_at AS picking_task_updated_at,
+          ar.status AS amr_status,
+          EXISTS (
+            SELECT 1
+            FROM order_items oi
+            JOIN order_item_batches oib ON oib.order_item_id = oi.id
+            WHERE oi.order_id = o.id
+          ) AS has_reserved_inventory
+       FROM orders o
+       LEFT JOIN customers c ON c.id = o.customer_id
+       LEFT JOIN picking_tasks pt ON pt.order_id = o.id
+       LEFT JOIN amr_robots ar ON ar.robot_code = pt.assigned_robot
+       WHERE UPPER(o.order_number) = UPPER($1)
+       LIMIT 1`,
+      [rawOrderId]
+    );
+
+    if (!orderResult.rows.length) {
+      return res.status(404).json({
+        error: `Order ${rawOrderId} was not found.`,
+      });
+    }
+
+    const row = orderResult.rows[0];
+
+    const itemsResult = await pool.query(
+      `SELECT
+          oi.product_title,
+          oi.quantity,
+          oi.unit_price,
+          oi.line_total
+       FROM order_items oi
+       WHERE oi.order_id = $1
+       ORDER BY oi.id`,
+      [row.id]
+    );
+
+    res.json({
+      orderId: row.order_number,
+      status: row.status,
+      customerName: row.customer_name || 'Customer',
+      subtotal: Number(row.subtotal || 0),
+      shippingFee: Number(row.shipping_fee || 0),
+      total: Number(row.total || 0),
+      currency: row.currency || 'INR',
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      packingStartedAt: row.packing_started_at || null,
+      dispatchedAt: row.dispatched_at || null,
+      hasReservedInventory: Boolean(row.has_reserved_inventory),
+      pickingTask: row.picking_task_number
+        ? {
+            id: row.picking_task_id,
+            taskNumber: row.picking_task_number,
+            status: row.picking_task_status,
+            assignedRobot: row.assigned_amr || null,
+            amrStatus: row.amr_status || null,
+            updatedAt: row.picking_task_updated_at || null,
+          }
+        : null,
+      items: itemsResult.rows.map((item) => ({
+        title: item.product_title,
+        quantity: Number(item.quantity || 0),
+        unitPrice: Number(item.unit_price || 0),
+        lineTotal: Number(item.line_total || 0),
+      })),
+    });
+  } catch (error) {
+    console.error('Customer order tracking lookup failed:', error);
+    res.status(500).json({
+      error: 'Unable to retrieve order tracking details.',
+    });
+  }
+});
+
+// --------------------------------------------------
 // GET SINGLE ORDER WITH FEFO ALLOCATIONS
 // --------------------------------------------------
 
@@ -620,13 +728,17 @@ app.get('/api/orders', async (req, res) => {
 });
 
 // --------------------------------------------------
-// CANCEL ORDER OR COMPLETE PICKING
+// CANCEL ORDER, COMPLETE PICKING, PACKING & DISPATCH
 // --------------------------------------------------
 
 app.patch('/api/orders/:id/status', async (req, res) => {
   const { status } = req.body;
 
-  if (!['Cancelled', 'Picking Completed'].includes(status)) {
+  if (
+    !['Cancelled', 'Picking Completed', 'Packing', 'Dispatched'].includes(
+      status
+    )
+  ) {
     return res.status(400).json({
       error: 'Invalid order status.',
     });
@@ -656,13 +768,107 @@ app.patch('/api/orders/:id/status', async (req, res) => {
 
     const order = orderResult.rows[0];
 
-    if (order.status !== 'Order Placed') {
-      throw Object.assign(
-        new Error(
-          'Order cannot be updated from its current status.'
-        ),
-        { statusCode: 409 }
+    // Stage 2: Start Packing (Picking Completed -> Packing)
+    if (status === 'Packing') {
+      if (order.status !== 'Picking Completed') {
+        const reason =
+          order.status === 'Packing'
+            ? 'Order is already in Packing.'
+            : order.status === 'Dispatched'
+              ? 'Order has already been Dispatched.'
+              : 'Only orders with status Picking Completed can enter Packing.';
+        throw Object.assign(new Error(reason), { statusCode: 409 });
+      }
+
+      const packingResult = await client.query(
+        `UPDATE orders
+         SET status = 'Packing',
+             packing_started_at = COALESCE(packing_started_at, CURRENT_TIMESTAMP),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+         RETURNING id, order_number, status, packing_started_at, dispatched_at, updated_at`,
+        [order.id]
       );
+
+      await client.query('COMMIT');
+
+      const updatedOrder = packingResult.rows[0];
+      publishOrderUpdate(updatedOrder);
+
+      return res.json({
+        message: 'Order moved to Packing.',
+        order: updatedOrder,
+      });
+    }
+
+    // Stage 2: Complete Packing / Dispatch (Packing -> Dispatched)
+    if (status === 'Dispatched') {
+      if (order.status !== 'Packing') {
+        const reason =
+          order.status === 'Dispatched'
+            ? 'Order has already been Dispatched.'
+            : 'Order must be in Packing before it can be Dispatched.';
+        throw Object.assign(new Error(reason), { statusCode: 409 });
+      }
+
+      const dispatchResult = await client.query(
+        `UPDATE orders
+         SET status = 'Dispatched',
+             dispatched_at = COALESCE(dispatched_at, CURRENT_TIMESTAMP),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+         RETURNING id, order_number, status, packing_started_at, dispatched_at, updated_at`,
+        [order.id]
+      );
+
+      await client.query('COMMIT');
+
+      const updatedOrder = dispatchResult.rows[0];
+      publishOrderUpdate(updatedOrder);
+
+      return res.json({
+        message: 'Order packing completed and dispatched.',
+        order: updatedOrder,
+      });
+    }
+
+    // Stage 1: Cancelled or Picking Completed (from Order Placed)
+    if (order.status !== 'Order Placed') {
+        throw Object.assign(
+            new Error(
+            'Order cannot be updated from its current status.'
+            ),
+            { statusCode: 409 }
+        );
+        }
+
+        const pickingTaskResult = await client.query(
+        `SELECT id, status, assigned_robot
+        FROM picking_tasks
+        WHERE order_id = $1
+        FOR UPDATE`,
+        [order.id]
+        );
+
+        if (!pickingTaskResult.rows.length) {
+        throw Object.assign(
+            new Error('Picking task not found for this order.'),
+            { statusCode: 404 }
+        );
+        }
+
+        const pickingTask = pickingTaskResult.rows[0];
+
+        if (
+        status === 'Picking Completed' &&
+        pickingTask.status !== 'In Progress'
+        ) {
+        throw Object.assign(
+            new Error(
+            'AMR must reach the picking stage before picking can be completed.'
+            ),
+            { statusCode: 409 }
+        );
     }
 
     const itemsResult = await client.query(
@@ -812,11 +1018,34 @@ app.patch('/api/orders/:id/status', async (req, res) => {
       [taskStatus, order.id]
     );
 
+    // Release the assigned AMR after successful picking completion.
+    if (
+      status === 'Picking Completed' &&
+      pickingTask.assigned_robot
+    ) {
+      await client.query(
+        `UPDATE amr_robots
+         SET status = 'Idle',
+             workload = GREATEST(workload - 1, 0),
+             updated_at = CURRENT_TIMESTAMP
+         WHERE robot_code = $1
+           AND status = 'Picking'`,
+        [pickingTask.assigned_robot]
+      );
+    }
+
     await client.query('COMMIT');
 
     const updatedOrder = updatedResult.rows[0];
 
     publishOrderUpdate(updatedOrder);
+    io.emit('pickingTaskUpdated', {
+      taskId: pickingTask.id,
+      orderId: order.id,
+      orderNumber: updatedOrder.order_number,
+      status: taskStatus,
+      assignedRobot: pickingTask.assigned_robot,
+    });
 
     res.json({
       message: 'Order status updated successfully.',

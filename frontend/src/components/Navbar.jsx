@@ -12,7 +12,7 @@ const NAV_ITEMS = [
   { id: 'home', label: 'Home' },
   { id: 'products', label: 'Products' },
   { id: 'categories', label: 'Categories' },
-  { id: 'orders', label: 'Orders' },
+  { id: 'orders', label: 'Track My Order' },
 ];
 
 export default function Navbar({

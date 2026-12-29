@@ -799,6 +799,19 @@
   cursor: not-allowed;
 }
 
+@keyframes wh-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: wh-spin 0.9s linear infinite;
+}
+
 /* ---------- Charts (Pure CSS / SVG) ---------- */
 .wh-bar-chart {
   display: flex;

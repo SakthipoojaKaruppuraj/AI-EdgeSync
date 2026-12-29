@@ -104,6 +104,10 @@ export async function fetchWarehouseOrderById(id, { signal } = {}) {
   return apiRequest(`/orders/${encodeURIComponent(id)}`, { signal });
 }
 
+export async function trackCustomerOrder(orderId, { signal } = {}) {
+  return apiRequest(`/orders/track/${encodeURIComponent(orderId)}`, { signal });
+}
+
 export async function fetchInventory({ signal } = {}) {
   const data = await apiRequest('/inventory', { signal });
   return Array.isArray(data?.inventory) ? data.inventory : [];

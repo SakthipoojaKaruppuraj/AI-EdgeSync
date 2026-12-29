@@ -1,41 +1,66 @@
 import {
+  Ban,
+  Bot,
   Box,
   Check,
   CheckCircle2,
   ClipboardCheck,
+  PackageCheck,
   PackageOpen,
   ShieldCheck,
   Truck,
 } from 'lucide-react';
-import { getStageIndex, WAREHOUSE_STAGES } from '../services/warehouseSocket';
+import {
+  CUSTOMER_TRACKING_STAGES,
+  deriveOrderProgress,
+} from '../utils/orderProgress';
+import { formatOrderTimestamp } from '../utils/formatters';
 
 const STAGE_ICONS = {
   'Order Placed': ClipboardCheck,
   'Inventory Reserved': ShieldCheck,
-  Picking: PackageOpen,
+  'AMR Assigned': Bot,
+  'Picking In Progress': PackageOpen,
+  'Picking Completed': PackageCheck,
   Packing: Box,
   Dispatched: Truck,
-  Delivered: CheckCircle2,
+  Completed: CheckCircle2,
 };
 
-export default function OrderStatusTracker({
-  currentStatus,
-  isPreview = false,
-  onPreviewStageChange,
-}) {
-  const activeIndex = getStageIndex(currentStatus);
+export default function OrderStatusTracker({ order }) {
+  const { isCancelled, activeIndex, stageDetails } =
+    deriveOrderProgress(order);
+
+  if (isCancelled) {
+    return (
+      <div className="cancelled-order-banner" role="status">
+        <div className="cancelled-icon-box">
+          <Ban size={22} />
+        </div>
+        <div>
+          <h4>Order Cancelled</h4>
+          <p>
+            This order was cancelled on{' '}
+            {formatOrderTimestamp(order.updatedAt || order.createdAt)}. Any
+            reserved inventory batches were released back to warehouse stock.
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="tracker-wrapper">
       <div
-        className="warehouse-stepper"
+        className="customer-stepper-grid"
         role="list"
-        aria-label="Warehouse fulfillment status stages"
+        aria-label="Live order fulfillment progress"
       >
-        {WAREHOUSE_STAGES.map((stage, idx) => {
+        {CUSTOMER_TRACKING_STAGES.map((stage, idx) => {
           const IconComponent = STAGE_ICONS[stage.key] || CheckCircle2;
-          const isCompleted = idx < activeIndex;
-          const isCurrent = idx === activeIndex;
+          const isCompleted =
+            idx < activeIndex || (activeIndex === 7 && idx === 7);
+          const isCurrent = idx === activeIndex && activeIndex < 7;
           const stateClass = isCompleted
             ? 'is-completed'
             : isCurrent
@@ -45,11 +70,11 @@ export default function OrderStatusTracker({
           return (
             <div
               key={stage.key}
-              className={`stepper-stage ${stateClass}`}
+              className={`customer-step-card ${stateClass}`}
               role="listitem"
               aria-current={isCurrent ? 'step' : undefined}
             >
-              <div className="stepper-node-row">
+              <div className="customer-step-top">
                 <div className="stepper-node">
                   {isCompleted ? (
                     <Check size={16} strokeWidth={2.6} />
@@ -57,46 +82,28 @@ export default function OrderStatusTracker({
                     <IconComponent size={16} />
                   )}
                 </div>
-                {idx < WAREHOUSE_STAGES.length - 1 && (
-                  <div
-                    className={`stepper-connector ${
-                      idx < activeIndex ? 'is-filled' : ''
-                    }`}
-                  />
-                )}
+                <span className="step-status-pill">
+                  {isCompleted
+                    ? 'Completed'
+                    : isCurrent
+                      ? 'Current'
+                      : 'Pending'}
+                </span>
               </div>
 
-              <div className="stepper-copy">
-                <div className="stepper-label">{stage.label}</div>
-                <div className="stepper-agent">{stage.agentRole}</div>
+              <div className="customer-step-body">
+                <div className="stepper-label">
+                  {String(idx + 1).padStart(2, '0')}. {stage.label}
+                </div>
+                <div className="stepper-agent">
+                  {stageDetails[stage.key] || stage.description}
+                </div>
                 <p className="stepper-desc">{stage.description}</p>
               </div>
             </div>
           );
         })}
       </div>
-
-      {isPreview && typeof onPreviewStageChange === 'function' && (
-        <div className="stage-preview-bar">
-          <span className="stage-preview-label">
-            UI Stage Preview (Socket.IO simulation):
-          </span>
-          <div className="stage-preview-buttons">
-            {WAREHOUSE_STAGES.map((stage) => (
-              <button
-                key={stage.key}
-                type="button"
-                className={`stage-chip-btn ${
-                  stage.key === currentStatus ? 'is-active' : ''
-                }`}
-                onClick={() => onPreviewStageChange(stage.key)}
-              >
-                {stage.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
     </div>
   );
 }

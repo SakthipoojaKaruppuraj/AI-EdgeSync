@@ -29,6 +29,16 @@ function isWarehouseRoute() {
   );
 }
 
+function getTrackedOrderIdFromUrl() {
+  if (typeof window === 'undefined') return '';
+  const match = window.location.hash.match(/^#\/track\/([^/?#]+)/i);
+  if (match?.[1]) {
+    return decodeURIComponent(match[1]);
+  }
+  const params = new URLSearchParams(window.location.search);
+  return params.get('orderId') || '';
+}
+
 export default function App() {
   const [portalMode, setPortalMode] = useState(() =>
     isWarehouseRoute() ? 'warehouse' : 'storefront'
@@ -69,7 +79,14 @@ export default function App() {
 }
 
 function CustomerStorefront({ onOpenWarehouse }) {
-  const [activeView, setActiveView] = useState('home');
+  const initialTrackedFromUrl = getTrackedOrderIdFromUrl();
+  const [activeView, setActiveView] = useState(() =>
+    initialTrackedFromUrl ||
+    (typeof window !== 'undefined' && window.location.hash.startsWith('#/track'))
+      ? 'orders'
+      : 'home'
+  );
+  const [trackedOrderId, setTrackedOrderId] = useState(initialTrackedFromUrl);
 
   // Filters
   const [searchInput, setSearchInput] = useState('');
@@ -122,7 +139,7 @@ function CustomerStorefront({ onOpenWarehouse }) {
     clearCart,
   } = useCart();
 
-  const { orders, addOrder, updateOrderStatus } = useOrders();
+  const { orders, addOrder } = useOrders();
 
   const cartQuantityById = useMemo(() => {
     const map = {};
@@ -259,12 +276,23 @@ function CustomerStorefront({ onOpenWarehouse }) {
     (orderRecord) => {
       addOrder(orderRecord);
       setLatestOrder(orderRecord);
+      setTrackedOrderId(orderRecord.orderId || '');
       clearCart();
       setActiveView('confirmation');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     },
     [addOrder, clearCart]
   );
+
+  const handleTrackSpecificOrder = useCallback((orderId) => {
+    const cleanId = String(orderId || '').trim();
+    if (cleanId) {
+      setTrackedOrderId(cleanId);
+      window.location.hash = `#/track/${encodeURIComponent(cleanId)}`;
+    }
+    setActiveView('orders');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   const isCatalogView = activeView === 'home' || activeView === 'products';
 
@@ -370,15 +398,16 @@ function CustomerStorefront({ onOpenWarehouse }) {
         {activeView === 'confirmation' && (
           <OrderConfirmationPage
             order={latestOrder}
-            onTrackOrder={() => handleNavigate('orders')}
+            onTrackOrder={handleTrackSpecificOrder}
             onContinueShopping={() => handleNavigate('products')}
           />
         )}
 
         {activeView === 'orders' && (
           <OrdersPage
-            orders={orders}
-            onUpdateOrderStatus={updateOrderStatus}
+            key={trackedOrderId || 'orders-lookup'}
+            initialOrderId={trackedOrderId}
+            recentOrders={orders}
             onBrowseProducts={() => handleNavigate('products')}
           />
         )}

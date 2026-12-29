@@ -24,7 +24,7 @@ export default function Footer({ onNavigate, onOpenWarehouse }) {
             Categories
           </button>
           <button type="button" onClick={() => onNavigate('orders')}>
-            Orders
+            Track My Order
           </button>
           <button type="button" onClick={onOpenWarehouse}>
             Warehouse Dashboard

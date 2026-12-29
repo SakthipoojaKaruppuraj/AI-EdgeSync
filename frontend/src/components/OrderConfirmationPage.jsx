@@ -141,9 +141,9 @@ export default function OrderConfirmationPage({
             <button
               type="button"
               className="btn btn-primary btn-lg"
-              onClick={onTrackOrder}
+              onClick={() => onTrackOrder(order.orderId)}
             >
-              <span>Track Warehouse Fulfillment</span>
+              <span>Track My Order</span>
               <ArrowRight size={18} />
             </button>
             <button
