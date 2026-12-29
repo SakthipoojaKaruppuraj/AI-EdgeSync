@@ -5,6 +5,7 @@ import {
   X,
   PackageCheck,
   Search,
+  LayoutDashboard,
 } from 'lucide-react';
 
 const NAV_ITEMS = [
@@ -22,6 +23,7 @@ export default function Navbar({
   orderCount,
   backendStatus,
   onQuickSearchClick,
+  onOpenWarehouse,
 }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -137,6 +139,16 @@ export default function Navbar({
 
           <button
             type="button"
+            className="warehouse-portal-btn"
+            onClick={onOpenWarehouse}
+            title="Open Warehouse Management Dashboard"
+          >
+            <LayoutDashboard size={16} />
+            <span>Warehouse Ops</span>
+          </button>
+
+          <button
+            type="button"
             className="cart-trigger-btn"
             onClick={onOpenCart}
             aria-label={`Open shopping cart, ${cartCount} items`}
@@ -174,6 +186,17 @@ export default function Navbar({
                 )}
               </button>
             ))}
+            <button
+              type="button"
+              className="mobile-nav-link"
+              onClick={() => {
+                setMobileMenuOpen(false);
+                onOpenWarehouse?.();
+              }}
+            >
+              <span>Warehouse Dashboard</span>
+              <LayoutDashboard size={16} />
+            </button>
           </div>
         </div>
       )}

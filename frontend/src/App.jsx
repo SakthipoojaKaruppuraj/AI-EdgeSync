@@ -18,9 +18,57 @@ import CheckoutPage from './components/CheckoutPage';
 import OrderConfirmationPage from './components/OrderConfirmationPage';
 import OrdersPage from './components/OrdersPage';
 import Footer from './components/Footer';
+import WarehouseDashboard from './components/warehouse/WarehouseDashboard';
 import './App.css';
 
+function isWarehouseRoute() {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.hash.startsWith('#/warehouse') ||
+    window.location.pathname.startsWith('/warehouse')
+  );
+}
+
 export default function App() {
+  const [portalMode, setPortalMode] = useState(() =>
+    isWarehouseRoute() ? 'warehouse' : 'storefront'
+  );
+
+  useEffect(() => {
+    const handleLocationChange = () => {
+      setPortalMode(isWarehouseRoute() ? 'warehouse' : 'storefront');
+    };
+    window.addEventListener('hashchange', handleLocationChange);
+    window.addEventListener('popstate', handleLocationChange);
+    return () => {
+      window.removeEventListener('hashchange', handleLocationChange);
+      window.removeEventListener('popstate', handleLocationChange);
+    };
+  }, []);
+
+  const openWarehouseDashboard = useCallback(() => {
+    window.location.hash = '#/warehouse';
+    setPortalMode('warehouse');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const openCustomerStorefront = useCallback(() => {
+    if (window.location.pathname.startsWith('/warehouse')) {
+      window.history.pushState({}, '', '/');
+    }
+    window.location.hash = '#/';
+    setPortalMode('storefront');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  if (portalMode === 'warehouse') {
+    return <WarehouseDashboard onSwitchToStorefront={openCustomerStorefront} />;
+  }
+
+  return <CustomerStorefront onOpenWarehouse={openWarehouseDashboard} />;
+}
+
+function CustomerStorefront({ onOpenWarehouse }) {
   const [activeView, setActiveView] = useState('home');
 
   // Filters
@@ -230,6 +278,7 @@ export default function App() {
         orderCount={orders.length}
         backendStatus={backendStatus}
         onQuickSearchClick={handleQuickSearchClick}
+        onOpenWarehouse={onOpenWarehouse}
       />
 
       <main className="main-content">
@@ -335,7 +384,7 @@ export default function App() {
         )}
       </main>
 
-      <Footer onNavigate={handleNavigate} />
+      <Footer onNavigate={handleNavigate} onOpenWarehouse={onOpenWarehouse} />
 
       {selectedProduct && (
         <ProductDetailModal

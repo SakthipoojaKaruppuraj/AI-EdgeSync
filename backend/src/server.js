@@ -940,6 +940,709 @@ app.get('/api/picking-tasks', async (req, res) => {
   }
 });
 
+
+// --------------------------------------------------
+// AMR SIMULATION AND TASK ALLOCATION
+// --------------------------------------------------
+
+// Get all robots
+app.get('/api/amrs', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT *
+       FROM amr_robots
+       ORDER BY id`
+    );
+
+    res.json({
+      count: result.rows.length,
+      robots: result.rows,
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      error: 'Unable to fetch AMR robots.',
+    });
+  }
+});
+
+// Calculate robot suitability score.
+// Higher score means a better candidate.
+function calculateAMRScore(robot, targetX, targetY) {
+  const battery = Number(robot.battery_level);
+  const workload = Number(robot.workload);
+  const reliability = Number(robot.reliability);
+
+  const dx = Number(robot.position_x) - targetX;
+  const dy = Number(robot.position_y) - targetY;
+  const distance = Math.sqrt(dx * dx + dy * dy);
+
+  const distanceScore = Math.max(
+    0,
+    100 - distance * 5
+  );
+
+  const workloadScore = Math.max(
+    0,
+    100 - workload * 25
+  );
+
+  return (
+    battery * 0.35 +
+    distanceScore * 0.25 +
+    workloadScore * 0.20 +
+    reliability * 0.20
+  );
+}
+
+// Allocate one pending task to the best available AMR.
+app.post('/api/amrs/allocate/:taskId', async (req, res) => {
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const taskResult = await client.query(
+      `SELECT *
+       FROM picking_tasks
+       WHERE id = $1
+       FOR UPDATE`,
+      [req.params.taskId]
+    );
+
+    if (!taskResult.rows.length) {
+      throw Object.assign(
+        new Error('Picking task not found.'),
+        { statusCode: 404 }
+      );
+    }
+
+    const task = taskResult.rows[0];
+
+    if (task.status !== 'Pending') {
+      throw Object.assign(
+        new Error('Task is not pending allocation.'),
+        { statusCode: 409 }
+      );
+    }
+
+    // Lock available robots.
+    const robotResult = await client.query(
+      `SELECT *
+       FROM amr_robots
+       WHERE status = 'Idle'
+         AND battery_level >= 20
+       ORDER BY id
+       FOR UPDATE`
+    );
+
+    if (!robotResult.rows.length) {
+      throw Object.assign(
+        new Error('No available AMR with sufficient battery.'),
+        { statusCode: 409 }
+      );
+    }
+
+    // Deterministic simulated warehouse destination.
+    const targetX = (Number(task.id) % 10) + 1;
+    const targetY = (Number(task.id) % 8) + 1;
+
+    const candidates = robotResult.rows.map(robot => ({
+      robot,
+      score: calculateAMRScore(
+        robot,
+        targetX,
+        targetY
+      ),
+    }));
+
+    candidates.sort((a, b) => b.score - a.score);
+
+    const selected = candidates[0];
+    const robot = selected.robot;
+
+    // Assign task and mark robot busy.
+    await client.query(
+      `UPDATE picking_tasks
+       SET assigned_robot = $1,
+           status = 'Assigned',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [robot.robot_code, task.id]
+    );
+
+    await client.query(
+      `UPDATE amr_robots
+       SET status = 'Busy',
+           workload = workload + 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [robot.id]
+    );
+
+    await client.query('COMMIT');
+
+    const assignment = {
+      taskId: task.id,
+      taskNumber: task.task_number,
+      robotId: robot.id,
+      robotCode: robot.robot_code,
+      allocationScore: Number(selected.score.toFixed(2)),
+      target: {
+        x: targetX,
+        y: targetY,
+      },
+      status: 'Assigned',
+    };
+
+    io.emit('amrAssigned', assignment);
+    io.emit('pickingTaskUpdated', assignment);
+
+    res.json({
+      message: 'AMR successfully assigned.',
+      assignment,
+      candidates: candidates.map(candidate => ({
+        robotCode: candidate.robot.robot_code,
+        score: Number(candidate.score.toFixed(2)),
+        battery: Number(candidate.robot.battery_level),
+        workload: Number(candidate.robot.workload),
+        reliability: Number(candidate.robot.reliability),
+      })),
+    });
+
+  } catch (error) {
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(rollbackError);
+      }
+    }
+
+    console.error('AMR allocation failed:', error);
+
+    res.status(error.statusCode || 500).json({
+      error: error.message || 'AMR allocation failed.',
+    });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// Allocate all pending tasks one by one.
+app.post('/api/amrs/allocate-pending', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT id
+       FROM picking_tasks
+       WHERE status = 'Pending'
+       ORDER BY created_at, id`
+    );
+
+    const assignments = [];
+    const failures = [];
+
+    for (const task of result.rows) {
+      try {
+        const response = await fetch(
+          `http://127.0.0.1:${PORT}/api/amrs/allocate/${task.id}`,
+          { method: 'POST' }
+        );
+
+        const data = await response.json();
+
+        if (response.ok) {
+          assignments.push(data.assignment);
+        } else {
+          failures.push({
+            taskId: task.id,
+            error: data.error,
+          });
+        }
+      } catch (error) {
+        failures.push({
+          taskId: task.id,
+          error: error.message,
+        });
+      }
+    }
+
+    res.json({
+      message: 'AMR allocation process completed.',
+      assignedCount: assignments.length,
+      failedCount: failures.length,
+      assignments,
+      failures,
+    });
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      error: 'Unable to allocate pending tasks.',
+    });
+  }
+});
+
+// Simulate AMR movement and picking completion readiness.
+app.post('/api/amrs/:robotCode/simulate', async (req, res) => {
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const robotResult = await client.query(
+      `SELECT *
+       FROM amr_robots
+       WHERE robot_code = $1
+       FOR UPDATE`,
+      [req.params.robotCode]
+    );
+
+    if (!robotResult.rows.length) {
+      throw Object.assign(
+        new Error('AMR robot not found.'),
+        { statusCode: 404 }
+      );
+    }
+
+    const robot = robotResult.rows[0];
+
+    if (robot.status !== 'Busy') {
+      throw Object.assign(
+        new Error('Robot has no assigned task.'),
+        { statusCode: 409 }
+      );
+    }
+
+    const taskResult = await client.query(
+      `SELECT *
+       FROM picking_tasks
+       WHERE assigned_robot = $1
+         AND status = 'Assigned'
+       ORDER BY created_at
+       LIMIT 1
+       FOR UPDATE`,
+      [robot.robot_code]
+    );
+
+    if (!taskResult.rows.length) {
+      throw Object.assign(
+        new Error('No assigned picking task found.'),
+        { statusCode: 404 }
+      );
+    }
+
+    const task = taskResult.rows[0];
+
+    const targetX = (Number(task.id) % 10) + 1;
+    const targetY = (Number(task.id) % 8) + 1;
+
+    const dx = targetX - Number(robot.position_x);
+    const dy = targetY - Number(robot.position_y);
+    const distance = Math.sqrt(dx * dx + dy * dy);
+
+    const batteryUsed = Math.max(
+      1,
+      Math.ceil(distance * 0.5)
+    );
+
+    const remainingBattery = Math.max(
+      0,
+      Number(robot.battery_level) - batteryUsed
+    );
+
+    // Simulated movement to the picking location.
+    await client.query(
+      `UPDATE amr_robots
+       SET position_x = $1,
+           position_y = $2,
+           battery_level = $3,
+           status = 'Picking',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $4`,
+      [
+        targetX,
+        targetY,
+        remainingBattery,
+        robot.id,
+      ]
+    );
+
+    await client.query(
+      `UPDATE picking_tasks
+       SET status = 'In Progress',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [task.id]
+    );
+
+    await client.query('COMMIT');
+
+    const movement = {
+      robotCode: robot.robot_code,
+      taskNumber: task.task_number,
+      from: {
+        x: Number(robot.position_x),
+        y: Number(robot.position_y),
+      },
+      to: {
+        x: targetX,
+        y: targetY,
+      },
+      distance: Number(distance.toFixed(2)),
+      batteryUsed,
+      remainingBattery,
+      status: 'Picking',
+    };
+
+    io.emit('amrMovement', movement);
+
+    res.json({
+      message: 'AMR movement simulation completed.',
+      movement,
+    });
+
+  } catch (error) {
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(rollbackError);
+      }
+    }
+
+    res.status(error.statusCode || 500).json({
+      error: error.message || 'AMR simulation failed.',
+    });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+
+// --------------------------------------------------
+// MULTI-AMR TASK NEGOTIATION
+// --------------------------------------------------
+
+app.post('/api/amrs/negotiate/:taskId', async (req, res) => {
+  let client;
+
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+
+    const taskResult = await client.query(
+      `SELECT *
+       FROM picking_tasks
+       WHERE id = $1
+       FOR UPDATE`,
+      [req.params.taskId]
+    );
+
+    if (!taskResult.rows.length) {
+      throw Object.assign(
+        new Error('Picking task not found.'),
+        { statusCode: 404 }
+      );
+    }
+
+    const task = taskResult.rows[0];
+
+    if (task.status !== 'Pending') {
+      throw Object.assign(
+        new Error('Only pending tasks can enter negotiation.'),
+        { statusCode: 409 }
+      );
+    }
+
+    // Each idle robot independently evaluates the task.
+    const robotResult = await client.query(
+      `SELECT *
+       FROM amr_robots
+       WHERE status = 'Idle'
+         AND battery_level >= 20
+       ORDER BY id
+       FOR UPDATE`
+    );
+
+    if (!robotResult.rows.length) {
+      throw Object.assign(
+        new Error('No eligible robots available for negotiation.'),
+        { statusCode: 409 }
+      );
+    }
+
+    const targetX = (Number(task.id) % 10) + 1;
+    const targetY = (Number(task.id) % 8) + 1;
+
+    const proposals = [];
+
+    for (const robot of robotResult.rows) {
+      const dx = Number(robot.position_x) - targetX;
+      const dy = Number(robot.position_y) - targetY;
+
+      const distance = Math.sqrt(dx * dx + dy * dy);
+
+      const score = calculateAMRScore(
+        robot,
+        targetX,
+        targetY
+      );
+
+      const proposal = {
+        robotId: robot.id,
+        robotCode: robot.robot_code,
+        score: Number(score.toFixed(2)),
+        distance: Number(distance.toFixed(2)),
+        battery: Number(robot.battery_level),
+        workload: Number(robot.workload),
+        reliability: Number(robot.reliability),
+      };
+
+      proposals.push(proposal);
+
+      await client.query(
+        `INSERT INTO amr_task_bids (
+          task_id, robot_id, bid_score,
+          estimated_distance, battery_at_bid,
+          workload_at_bid, bid_status
+        )
+        VALUES ($1,$2,$3,$4,$5,$6,'Proposed')
+        ON CONFLICT (task_id, robot_id)
+        DO UPDATE SET
+          bid_score = EXCLUDED.bid_score,
+          estimated_distance = EXCLUDED.estimated_distance,
+          battery_at_bid = EXCLUDED.battery_at_bid,
+          workload_at_bid = EXCLUDED.workload_at_bid,
+          bid_status = 'Proposed',
+          proposed_at = CURRENT_TIMESTAMP`,
+        [
+          task.id,
+          robot.id,
+          proposal.score,
+          proposal.distance,
+          proposal.battery,
+          proposal.workload,
+        ]
+      );
+    }
+
+    // Select the highest-scoring proposal.
+    proposals.sort((a, b) => b.score - a.score);
+
+    const winner = proposals[0];
+
+    await client.query(
+      `UPDATE amr_task_bids
+       SET bid_status = CASE
+         WHEN robot_id = $1 THEN 'Won'
+         ELSE 'Rejected'
+       END
+       WHERE task_id = $2`,
+      [winner.robotId, task.id]
+    );
+
+    await client.query(
+      `UPDATE picking_tasks
+       SET assigned_robot = $1,
+           status = 'Assigned',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2`,
+      [winner.robotCode, task.id]
+    );
+
+    await client.query(
+      `UPDATE amr_robots
+       SET status = 'Busy',
+           workload = workload + 1,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [winner.robotId]
+    );
+
+    await client.query('COMMIT');
+
+    const negotiation = {
+      taskId: task.id,
+      taskNumber: task.task_number,
+      target: { x: targetX, y: targetY },
+      proposals,
+      winner: {
+        robotId: winner.robotId,
+        robotCode: winner.robotCode,
+        score: winner.score,
+      },
+      status: 'Negotiation Completed',
+    };
+
+    io.emit('amrNegotiation', negotiation);
+    io.emit('amrAssigned', negotiation);
+
+    res.json({
+      message: 'Multi-AMR negotiation completed.',
+      negotiation,
+    });
+
+  } catch (error) {
+    if (client) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(rollbackError);
+      }
+    }
+
+    console.error('AMR negotiation failed:', error);
+
+    res.status(error.statusCode || 500).json({
+      error: error.message || 'AMR negotiation failed.',
+    });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+// View bids for a picking task.
+app.get('/api/amrs/bids/:taskId', async (req, res) => {
+  try {
+    const result = await pool.query(
+      `SELECT
+          b.id,
+          b.task_id,
+          r.robot_code,
+          b.bid_score,
+          b.estimated_distance,
+          b.battery_at_bid,
+          b.workload_at_bid,
+          b.bid_status,
+          b.proposed_at
+       FROM amr_task_bids b
+       JOIN amr_robots r ON r.id = b.robot_id
+       WHERE b.task_id = $1
+       ORDER BY b.bid_score DESC`,
+      [req.params.taskId]
+    );
+
+    res.json({
+      count: result.rows.length,
+      bids: result.rows,
+    });
+
+  } catch (error) {
+    console.error(error);
+    res.status(500).json({
+      error: 'Unable to fetch AMR bids.',
+    });
+  }
+});
+
+
+// BATCH 9: AMR failure detection and automatic recovery
+app.post('/api/amrs/:robotCode/fail/:taskId', async (req, res) => {
+  const { robotCode, taskId } = req.params;
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    const taskResult = await client.query(
+      `SELECT * FROM picking_tasks
+       WHERE id = $1
+       FOR UPDATE`,
+      [taskId]
+    );
+
+    if (taskResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ message: 'Picking task not found.' });
+    }
+
+    const task = taskResult.rows[0];
+
+    if (
+      task.assigned_robot !== robotCode ||
+      !['Assigned', 'In Progress'].includes(task.status)
+    ) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        message: 'Robot is not assigned to this active task.'
+      });
+    }
+
+    const robotResult = await client.query(
+      `SELECT * FROM amr_robots
+       WHERE robot_code = $1
+       FOR UPDATE`,
+      [robotCode]
+    );
+
+    if (robotResult.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ message: 'AMR not found.' });
+    }
+
+    // Mark the failed robot unavailable.
+    await client.query(
+      `UPDATE amr_robots
+       SET status = 'Failed',
+           workload = GREATEST(workload - 1, 0),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE robot_code = $1`,
+      [robotCode]
+    );
+
+    // Release the task for reassignment.
+    await client.query(
+      `UPDATE picking_tasks
+       SET status = 'Pending',
+           assigned_robot = NULL
+       WHERE id = $1`,
+      [taskId]
+    );
+
+    await client.query('COMMIT');
+
+    // Trigger negotiation with the remaining available robots.
+    const port = process.env.PORT || 5001;
+    const negotiationResponse = await fetch(
+      `http://localhost:${port}/api/amrs/negotiate/${taskId}`,
+      { method: 'POST' }
+    );
+
+    const negotiation = await negotiationResponse.json();
+
+    if (!negotiationResponse.ok) {
+      return res.status(503).json({
+        message: 'Robot failure detected. Task released but reassignment failed.',
+        failedRobot: robotCode,
+        taskId: Number(taskId),
+        negotiation
+      });
+    }
+
+    return res.json({
+      message: 'AMR failure detected and task recovery completed.',
+      failedRobot: robotCode,
+      taskId: Number(taskId),
+      recovery: negotiation
+    });
+
+  } catch (error) {
+    await client.query('ROLLBACK');
+    console.error('AMR failure recovery error:', error);
+
+    return res.status(500).json({
+      message: 'AMR failure recovery failed.',
+      error: error.message
+    });
+  } finally {
+    client.release();
+  }
+});
+
+
+
 // --------------------------------------------------
 // 404 HANDLER
 // --------------------------------------------------

@@ -1,4 +1,4 @@
-export default function Footer({ onNavigate }) {
+export default function Footer({ onNavigate, onOpenWarehouse }) {
   return (
     <footer className="site-footer">
       <div className="container footer-inner">
@@ -25,6 +25,9 @@ export default function Footer({ onNavigate }) {
           </button>
           <button type="button" onClick={() => onNavigate('orders')}>
             Orders
+          </button>
+          <button type="button" onClick={onOpenWarehouse}>
+            Warehouse Dashboard
           </button>
         </div>
       </div>
