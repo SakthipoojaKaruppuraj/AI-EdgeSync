@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Award,
   CheckCircle2,
@@ -7,7 +8,7 @@ import {
   RotateCcw,
   XCircle,
 } from 'lucide-react';
-import { NEGOTIATION_WEIGHTS } from '../../data/warehouseMockData';
+import { fetchAmrBids } from '../../services/api';
 
 const NEGOTIATION_STEPS = [
   { num: 1, title: 'Task Created' },
@@ -18,87 +19,131 @@ const NEGOTIATION_STEPS = [
   { num: 6, title: 'Task Assigned' },
 ];
 
-function computeProposal(amr, task) {
-  const dx = amr.position.x - task.destinationPos.x;
-  const dy = amr.position.y - task.destinationPos.y;
-  const distanceMeters = Math.round(Math.hypot(dx, dy) * 10) / 10;
-
-  // Normalize distance (closer = higher score, max 100m scale)
-  const distanceScore = Math.max(0, Math.min(100, 100 - distanceMeters * 1.1));
-  const batteryScore = amr.battery;
-  const workloadScore = Math.max(0, 100 - amr.workload);
-  const reliabilityScore = amr.reliability;
-
-  const isEligible = amr.status !== 'Failed' && amr.status !== 'Charging';
-
-  const finalScore = isEligible
-    ? Math.round(
-        (batteryScore * NEGOTIATION_WEIGHTS.battery +
-          distanceScore * NEGOTIATION_WEIGHTS.distance +
-          workloadScore * NEGOTIATION_WEIGHTS.workload +
-          reliabilityScore * NEGOTIATION_WEIGHTS.reliability) *
-          10
-      ) / 10
-    : 0;
-
-  return {
-    amrId: amr.id,
-    status: amr.status,
-    battery: amr.battery,
-    distanceMeters,
-    distanceScore: Math.round(distanceScore),
-    workload: amr.workload,
-    reliability: amr.reliability,
-    isEligible,
-    finalScore,
-  };
-}
-
 export default function TaskNegotiationView({
-  tasks,
-  amrs,
+  tasks = [],
+  amrs = [],
   onAssignTaskToAmr,
 }) {
-  const [selectedTaskId, setSelectedTaskId] = useState(tasks[0]?.taskId || '');
-  const [flowStep, setFlowStep] = useState(5);
+  const [selectedTaskId, setSelectedTaskId] = useState('');
+  const [flowStep, setFlowStep] = useState(1);
+  const [bids, setBids] = useState([]);
+  const [loadingBids, setLoadingBids] = useState(false);
+  const [negotiating, setNegotiating] = useState(false);
+  const [error, setError] = useState('');
 
   const selectedTask =
-    tasks.find((t) => t.taskId === selectedTaskId) || tasks[0];
+    tasks.find((task) => String(task.taskId) === String(selectedTaskId)) ||
+    tasks[0];
+
+  useEffect(() => {
+    if (tasks.length > 0 && !selectedTaskId) {
+      setSelectedTaskId(String(tasks[0].taskId));
+    }
+  }, [tasks, selectedTaskId]);
+
+  const loadBids = useCallback(async (taskId) => {
+    if (!taskId) {
+      setBids([]);
+      return;
+    }
+
+    setLoadingBids(true);
+    setError('');
+
+    try {
+      const result = await fetchAmrBids(taskId);
+      setBids(result?.bids || []);
+    } catch (err) {
+      setBids([]);
+      setError(err.message || 'Unable to load backend bids.');
+    } finally {
+      setLoadingBids(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!selectedTask) {
+      setBids([]);
+      return;
+    }
+
+    loadBids(selectedTask.taskId);
+    setFlowStep(selectedTask.status === 'Assigned' ? 6 : 1);
+  }, [selectedTask?.taskId, loadBids]);
 
   const proposals = useMemo(() => {
-    if (!selectedTask) return [];
-    const list = amrs.map((amr) => computeProposal(amr, selectedTask));
-    const eligibleSorted = [...list]
-      .filter((p) => p.isEligible)
-      .sort((a, b) => b.finalScore - a.finalScore);
-    const winnerId = eligibleSorted[0]?.amrId || null;
+    return bids
+      .map((bid) => {
+        const robot = amrs.find(
+          (amr) => amr.id === bid.robot_code
+        );
 
-    return list
-      .map((p) => ({
-        ...p,
-        isWinner: p.amrId === winnerId && p.isEligible,
-        rejectionReason: !p.isEligible
-          ? `Ineligible (${p.status})`
-          : p.amrId !== winnerId
-            ? 'Outscored by winning proposal'
-            : '',
-      }))
-      .sort((a, b) => b.finalScore - a.finalScore);
-  }, [amrs, selectedTask]);
+        return {
+          amrId: bid.robot_code,
+          status: robot?.status || 'Unknown',
+          battery: Number(bid.battery_at_bid ?? 0),
+          distance: Number(bid.estimated_distance ?? 0),
+          workload: Number(bid.workload_at_bid ?? 0),
+          reliability: robot?.reliability,
+          score: Number(bid.bid_score ?? 0),
+          bidStatus: bid.bid_status,
+          isWinner: String(bid.bid_status).toLowerCase() === 'won',
+          isRejected: String(bid.bid_status).toLowerCase() === 'rejected',
+        };
+      })
+      .sort((a, b) => b.score - a.score);
+  }, [bids, amrs]);
 
-  const winner = proposals.find((p) => p.isWinner);
+  const winner = proposals.find((proposal) => proposal.isWinner);
+
+  const eligibleAmrs = amrs.filter(
+    (amr) => amr.status === 'Idle' && Number(amr.battery) >= 20
+  );
+
+  const handleSelectTask = (task) => {
+    setSelectedTaskId(String(task.taskId));
+    setError('');
+  };
+
+  const handleNegotiate = async () => {
+    if (!selectedTask || selectedTask.status !== 'Pending') return;
+
+    if (eligibleAmrs.length === 0) {
+      setError('No eligible Idle AMR is currently available.');
+      return;
+    }
+
+    if (!onAssignTaskToAmr) {
+      setError('Backend negotiation handler is unavailable.');
+      return;
+    }
+
+    setNegotiating(true);
+    setError('');
+    setFlowStep(2);
+
+    try {
+      await onAssignTaskToAmr(
+        selectedTask.taskId,
+        null,
+        selectedTask
+      );
+
+      await loadBids(selectedTask.taskId);
+      setFlowStep(6);
+    } catch (err) {
+      setError(err.message || 'AMR negotiation failed.');
+      setFlowStep(1);
+    } finally {
+      setNegotiating(false);
+    }
+  };
 
   const runNegotiationAnimation = () => {
     setFlowStep(1);
-    [2, 3, 4, 5].forEach((step, idx) => {
-      setTimeout(() => setFlowStep(step), (idx + 1) * 350);
+    [2, 3, 4, 5, 6].forEach((step, index) => {
+      setTimeout(() => setFlowStep(step), (index + 1) * 350);
     });
-  };
-
-  const handleConfirmAssignment = () => {
-    if (!selectedTask || !winner) return;
-    setFlowStep(6);
-    onAssignTaskToAmr(selectedTask.taskId, winner.amrId, selectedTask);
   };
 
   return (
@@ -110,10 +155,10 @@ export default function TaskNegotiationView({
               Decentralized Multi-AMR Bidding Weights
             </h3>
             <p className="wh-card-subtitle">
-              Composite score computed autonomously across eligible warehouse
-              agents.
+              Backend negotiation using battery, distance, workload and reliability.
             </p>
           </div>
+
           <div className="wh-weights-strip">
             <span className="wh-weight-pill">Battery: 35%</span>
             <span className="wh-weight-pill">Distance: 25%</span>
@@ -123,21 +168,21 @@ export default function TaskNegotiationView({
         </div>
 
         <div className="wh-flow-steps">
-          {NEGOTIATION_STEPS.map((step) => {
-            const isDone = step.num < flowStep;
-            const isCurrent = step.num === flowStep;
-            return (
-              <div
-                key={step.num}
-                className={`wh-flow-step ${
-                  isDone ? 'is-done' : isCurrent ? 'is-active' : ''
-                }`}
-              >
-                <span className="wh-flow-step-num">Step 0{step.num}</span>
-                <span className="wh-flow-step-title">{step.title}</span>
-              </div>
-            );
-          })}
+          {NEGOTIATION_STEPS.map((step) => (
+            <div
+              key={step.num}
+              className={`wh-flow-step ${
+                step.num < flowStep
+                  ? 'is-done'
+                  : step.num === flowStep
+                    ? 'is-active'
+                    : ''
+              }`}
+            >
+              <span className="wh-flow-step-num">Step 0{step.num}</span>
+              <span className="wh-flow-step-title">{step.title}</span>
+            </div>
+          ))}
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
@@ -147,48 +192,68 @@ export default function TaskNegotiationView({
             onClick={runNegotiationAnimation}
           >
             <Play size={15} />
-            <span>Replay Negotiation Protocol</span>
+            <span>Replay Protocol</span>
           </button>
+
           <button
             type="button"
             className="wh-btn wh-btn-primary"
-            disabled={!winner || selectedTask?.status === 'Assigned'}
-            onClick={handleConfirmAssignment}
+            disabled={
+              !selectedTask ||
+              selectedTask.status !== 'Pending' ||
+              negotiating ||
+              eligibleAmrs.length === 0
+            }
+            onClick={handleNegotiate}
           >
             <CheckCircle2 size={15} />
             <span>
-              {selectedTask?.status === 'Assigned'
-                ? `Assigned to ${selectedTask.assignedAmr}`
-                : winner
-                  ? `Assign Task to Winner (${winner.amrId})`
-                  : 'No Eligible AMR'}
+              {negotiating
+                ? 'Negotiating...'
+                : selectedTask?.status === 'Assigned'
+                  ? `Assigned to ${selectedTask.assignedAmr || 'AMR'}`
+                  : eligibleAmrs.length === 0
+                    ? 'No Eligible Idle AMR'
+                    : 'Negotiate and Assign AMR'}
             </span>
           </button>
         </div>
+
+        {error && (
+          <p style={{ color: '#dc2626', marginTop: 12 }}>
+            {error}
+          </p>
+        )}
+
+        {winner && (
+          <p style={{ color: '#047857', marginTop: 12 }}>
+            Backend winner: <strong>{winner.amrId}</strong> — Score:{' '}
+            <strong>{winner.score.toFixed(2)}</strong>
+          </p>
+        )}
       </div>
 
       <div className="wh-grid-asymmetric">
         <div className="wh-card">
           <div className="wh-card-header">
             <div>
-              <h3 className="wh-card-title">Pending Picking Tasks</h3>
+              <h3 className="wh-card-title">Picking Tasks</h3>
               <p className="wh-card-subtitle">
-                Select a task to inspect agent proposals and winning bid
+                Select a task to inspect its actual backend proposals.
               </p>
             </div>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {tasks.map((task) => {
-              const isSelected = task.taskId === selectedTask?.taskId;
+              const isSelected =
+                String(task.taskId) === String(selectedTask?.taskId);
+
               return (
                 <button
                   key={task.taskId}
                   type="button"
-                  onClick={() => {
-                    setSelectedTaskId(task.taskId);
-                    setFlowStep(task.status === 'Assigned' ? 6 : 5);
-                  }}
+                  onClick={() => handleSelectTask(task)}
                   style={{
                     textAlign: 'left',
                     padding: '13px 15px',
@@ -211,8 +276,7 @@ export default function TaskNegotiationView({
                       {task.product}
                     </div>
                     <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
-                      {task.pickupZone} · Target ({task.destinationPos.x}m,{' '}
-                      {task.destinationPos.y}m)
+                      {task.pickupZone}
                     </div>
                   </div>
 
@@ -222,20 +286,24 @@ export default function TaskNegotiationView({
                     }`}
                   >
                     {task.status === 'Assigned'
-                      ? `Assigned (${task.assignedAmr})`
-                      : task.priority}
+                      ? `Assigned (${task.assignedAmr || 'AMR'})`
+                      : task.status}
                   </span>
                 </button>
               );
             })}
+
+            {tasks.length === 0 && <p>No picking tasks available.</p>}
           </div>
         </div>
 
         <div className="wh-card">
           <div className="wh-card-header">
             <div>
-              <h3 className="wh-card-title">Available AMR Agents</h3>
-              <p className="wh-card-subtitle">Current capability snapshot</p>
+              <h3 className="wh-card-title">AMR Agents</h3>
+              <p className="wh-card-subtitle">
+                Current backend robot status.
+              </p>
             </div>
             <GitCompareArrows size={18} color="#2563eb" />
           </div>
@@ -257,10 +325,11 @@ export default function TaskNegotiationView({
                 <div>
                   <div style={{ fontWeight: 700 }}>{amr.id}</div>
                   <div style={{ fontSize: 12, color: '#64748b' }}>
-                    Battery {amr.battery}% · Load {amr.workload}% · Rel{' '}
+                    Battery {amr.battery}% · Load {amr.workload}% · Reliability{' '}
                     {amr.reliability}%
                   </div>
                 </div>
+
                 <span
                   className={`wh-badge ${
                     amr.status === 'Failed'
@@ -283,20 +352,21 @@ export default function TaskNegotiationView({
           <div className="wh-card-header">
             <div>
               <h3 className="wh-card-title">
-                Bid Comparison Table — {selectedTask.taskId} ({selectedTask.orderId})
+                Backend Bid Comparison — {selectedTask.taskId}
               </h3>
               <p className="wh-card-subtitle">
-                Destination ({selectedTask.destinationPos.x}m,{' '}
-                {selectedTask.destinationPos.y}m) in {selectedTask.pickupZone}
+                Order: {selectedTask.orderId}
               </p>
             </div>
+
             <button
               type="button"
               className="wh-btn wh-btn-outline wh-btn-sm"
-              onClick={() => setFlowStep(5)}
+              onClick={() => loadBids(selectedTask.taskId)}
+              disabled={loadingBids}
             >
               <RotateCcw size={13} />
-              <span>Recalculate</span>
+              <span>{loadingBids ? 'Loading...' : 'Refresh Bids'}</span>
             </button>
           </div>
 
@@ -306,40 +376,36 @@ export default function TaskNegotiationView({
                 <tr>
                   <th>AMR Agent</th>
                   <th>Status</th>
-                  <th>Battery (35%)</th>
-                  <th>Distance to Target (25%)</th>
-                  <th>Workload (20%)</th>
-                  <th>Reliability (20%)</th>
-                  <th>Final Score</th>
+                  <th>Battery</th>
+                  <th>Distance</th>
+                  <th>Workload</th>
+                  <th>Reliability</th>
+                  <th>Backend Score</th>
                   <th>Outcome</th>
                 </tr>
               </thead>
+
               <tbody>
-                {proposals.map((p) => (
+                {proposals.map((proposal) => (
                   <tr
-                    key={p.amrId}
-                    className={p.isWinner ? 'wh-winner-row' : ''}
+                    key={proposal.amrId}
+                    className={proposal.isWinner ? 'wh-winner-row' : ''}
                   >
+                    <td><strong>{proposal.amrId}</strong></td>
+                    <td>{proposal.status}</td>
+                    <td>{proposal.battery}%</td>
+                    <td>{proposal.distance.toFixed(2)} m</td>
+                    <td>{proposal.workload}</td>
                     <td>
-                      <strong>{p.amrId}</strong>
-                    </td>
-                    <td>{p.status}</td>
-                    <td>{p.battery}%</td>
-                    <td>
-                      {p.distanceMeters} m{' '}
-                      <span style={{ color: '#64748b', fontSize: 12 }}>
-                        (score {p.distanceScore})
-                      </span>
-                    </td>
-                    <td>{p.workload}%</td>
-                    <td>{p.reliability}%</td>
-                    <td>
-                      <strong style={{ fontSize: 15 }}>
-                        {p.isEligible ? p.finalScore : 'N/A'}
-                      </strong>
+                      {proposal.reliability != null
+                        ? `${proposal.reliability}%`
+                        : '—'}
                     </td>
                     <td>
-                      {p.isWinner ? (
+                      <strong>{proposal.score.toFixed(2)}</strong>
+                    </td>
+                    <td>
+                      {proposal.isWinner ? (
                         <span className="wh-badge green">
                           <Award size={13} />
                           <span>Winning Robot</span>
@@ -347,12 +413,22 @@ export default function TaskNegotiationView({
                       ) : (
                         <span className="wh-badge red">
                           <XCircle size={13} />
-                          <span>Rejected ({p.rejectionReason})</span>
+                          <span>
+                            {proposal.isRejected ? 'Rejected' : proposal.bidStatus}
+                          </span>
                         </span>
                       )}
                     </td>
                   </tr>
                 ))}
+
+                {!loadingBids && proposals.length === 0 && (
+                  <tr>
+                    <td colSpan="8" style={{ textAlign: 'center', padding: 20 }}>
+                      No backend bids recorded for this task yet.
+                    </td>
+                  </tr>
+                )}
               </tbody>
             </table>
           </div>

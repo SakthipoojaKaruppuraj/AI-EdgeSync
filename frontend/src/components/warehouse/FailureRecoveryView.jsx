@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+
+import { useState } from 'react';
 import {
   AlertOctagon,
   CheckCircle2,
@@ -7,86 +8,111 @@ import {
   Zap,
 } from 'lucide-react';
 
-const RECOVERY_TIMELINE_STEPS = [
-  {
-    step: 1,
-    title: 'AMR-02 Fails Mid-Task',
-    detail: 'AMR-02 experiences Drive Motor Overcurrent while fulfilling TSK-409 (ORD-9043).',
-  },
-  {
-    step: 2,
-    title: 'Watchdog Detects Failure',
-    detail: 'EdgeSync Heartbeat Monitor flags AMR-02 offline within 1.1s.',
-  },
-  {
-    step: 3,
-    title: 'Affected Task Released',
-    detail: 'TSK-409 state unlocked and returned to the decentralized task pool.',
-  },
-  {
-    step: 4,
-    title: 'Available AMRs Bid',
-    detail: 'AMR-01 (Score 79.4) and AMR-03 (Score 91.8) submit recovery proposals.',
-  },
-  {
-    step: 5,
-    title: 'AMR-03 Wins Negotiation',
-    detail: 'AMR-03 selected via highest battery (92%) and lowest workload (14%).',
-  },
-  {
-    step: 6,
-    title: 'Task Automatically Reassigned',
-    detail: 'TSK-409 (ORD-9043) handed over to AMR-03 with zero manual intervention.',
-  },
+const RECOVERY_STEPS = [
+  'Failure simulation requested',
+  'Robot marked as Failed',
+  'Active task returned to Pending',
+  'Available AMRs submit new bids',
+  'Winning AMR selected',
+  'Task reassigned',
 ];
 
 export default function FailureRecoveryView({
-  incidents,
-  amrs,
+  incidents = [],
+  amrs = [],
+  tasks = [],
   onSimulateFailure,
   onResetSimulation,
 }) {
+  const [selectedRobot, setSelectedRobot] = useState('');
   const [activeStep, setActiveStep] = useState(0);
-  const [simRunning, setSimRunning] = useState(false);
-  const timersRef = useRef([]);
+  const [running, setRunning] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState('');
 
-  useEffect(() => {
-    return () => {
-      timersRef.current.forEach((id) => clearTimeout(id));
-    };
-  }, []);
+  // Support both frontend and backend field names.
+  const getAssignedRobot = (task) =>
+    task.assignedAmr ||
+    task.assigned_robot ||
+    task.assignedRobot ||
+    '';
 
-  const amr02Failed = amrs.find((a) => a.id === 'AMR-02')?.status === 'Failed';
+  const getAmrCode = (amr) =>
+    amr.robotCode ||
+    amr.robot_code ||
+    (typeof amr.id === 'string' ? amr.id : '');
 
-  const handleTriggerSimulation = () => {
-    timersRef.current.forEach((id) => clearTimeout(id));
-    timersRef.current = [];
+  const getTaskDatabaseId = (task) =>
+    task.databaseId ?? task.id ?? null;
 
-    setSimRunning(true);
+  const activeTasks = tasks.filter(
+    (task) =>
+      getAssignedRobot(task) &&
+      ['Assigned', 'In Progress', 'Picking'].includes(task.status)
+  );
+
+  const selectedTask = activeTasks.find(
+    (task) => getAssignedRobot(task) === selectedRobot
+  );
+
+  const handleFailure = async () => {
+    if (!selectedRobot || !selectedTask || !onSimulateFailure) {
+      setError('Select a robot with an active assigned task.');
+      return;
+    }
+
+    const databaseTaskId = getTaskDatabaseId(selectedTask);
+
+    if (!databaseTaskId) {
+      setError('The selected task does not have a valid database ID.');
+      return;
+    }
+
+    setRunning(true);
+    setError('');
+    setResult(null);
     setActiveStep(1);
 
-    // Step 1 immediately marks AMR-02 as Failed in mock state
-    onSimulateFailure('fail');
+    try {
+      const response = await onSimulateFailure(
+        'fail',
+        selectedRobot,
+        databaseTaskId
+      );
 
-    [2, 3, 4, 5, 6].forEach((stepNum, idx) => {
-      const id = setTimeout(() => {
-        setActiveStep(stepNum);
-        if (stepNum === 6) {
-          onSimulateFailure('recover');
-          setSimRunning(false);
-        }
-      }, (idx + 1) * 650);
-      timersRef.current.push(id);
-    });
+      setResult(response || {
+        message: 'Recovery request completed.',
+      });
+
+      setActiveStep(6);
+    } catch (err) {
+      setError(
+        err.message || 'Failure recovery could not be completed.'
+      );
+      setActiveStep(0);
+    } finally {
+      setRunning(false);
+    }
   };
 
   const handleReset = () => {
-    timersRef.current.forEach((id) => clearTimeout(id));
-    timersRef.current = [];
-    setSimRunning(false);
     setActiveStep(0);
-    onResetSimulation();
+    setResult(null);
+    setError('');
+    setSelectedRobot('');
+    onResetSimulation?.();
   };
+
+  const recoveryWinner =
+    result?.recovery?.negotiation?.winner?.robot_code ||
+    result?.recovery?.negotiation?.winner?.robotCode ||
+    result?.negotiation?.winner?.robot_code ||
+    result?.negotiation?.winner?.robotCode ||
+    result?.assignment?.robot_code ||
+    result?.assignment?.robotCode ||
+    result?.winner?.robot_code ||
+    result?.winner?.robotCode ||
+    null;
 
   return (
     <>
@@ -94,60 +120,107 @@ export default function FailureRecoveryView({
         <div className="wh-card-header">
           <div>
             <h3 className="wh-card-title">
-              Autonomous Failure Recovery &amp; Self-Healing Workflow
+              Autonomous Failure Recovery &amp; Self-Healing
             </h3>
             <p className="wh-card-subtitle">
-              Demonstrates automatic fault detection, task release, decentralized
-              re-bidding, and zero-downtime task handover (frontend mock state).
+              Backend-driven failure simulation, task release and AMR
+              re-negotiation.
             </p>
           </div>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
-            <button
-              type="button"
-              className="wh-btn wh-btn-danger"
-              onClick={handleTriggerSimulation}
-              disabled={simRunning}
-            >
-              <Zap size={15} />
-              <span>
-                {simRunning ? 'Simulating Self-Healing...' : 'Simulate AMR Failure'}
-              </span>
-            </button>
-            <button
-              type="button"
-              className="wh-btn wh-btn-outline"
-              onClick={handleReset}
-            >
-              <RotateCcw size={15} />
-              <span>Reset Simulation</span>
-            </button>
-          </div>
+
+          <span className="wh-badge green">
+            Backend Connected
+          </span>
         </div>
 
+        <div
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 10,
+            marginBottom: 18,
+          }}
+        >
+          <select
+            value={selectedRobot}
+            onChange={(event) => setSelectedRobot(event.target.value)}
+            disabled={running}
+            style={{
+              padding: '10px 13px',
+              border: '1px solid #cbd5e1',
+              borderRadius: 8,
+              minWidth: 180,
+            }}
+          >
+            <option value="">Select AMR with active task</option>
+
+            {activeTasks.map((task) => (
+              <option
+                key={getTaskDatabaseId(task) ?? task.taskId}
+                value={getAssignedRobot(task)}
+              >
+                {getAssignedRobot(task)} — {task.taskId}
+              </option>
+            ))}
+          </select>
+
+          <button
+            type="button"
+            className="wh-btn wh-btn-danger"
+            onClick={handleFailure}
+            disabled={running || !selectedTask}
+          >
+            <Zap size={15} />
+            <span>
+              {running ? 'Recovering...' : 'Simulate AMR Failure'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="wh-btn wh-btn-outline"
+            onClick={handleReset}
+            disabled={running}
+          >
+            <RotateCcw size={15} />
+            <span>Reset View</span>
+          </button>
+        </div>
+
+        {selectedTask && (
+          <p
+            style={{
+              fontSize: 13,
+              color: '#475569',
+              marginBottom: 15,
+            }}
+          >
+            Selected task: <strong>{selectedTask.taskId}</strong>
+            {' · '}Order: <strong>{selectedTask.orderId || selectedTask.order_number || '—'}</strong>
+            {' · '}Robot: <strong>{selectedRobot}</strong>
+          </p>
+        )}
+
         <div className="wh-flow-steps">
-          {RECOVERY_TIMELINE_STEPS.map((item) => {
-            const isDone = activeStep > item.step || (activeStep === 6 && item.step === 6);
-            const isCurrent = activeStep === item.step && activeStep !== 6;
-            const isAlert = item.step === 1 && activeStep >= 1;
+          {RECOVERY_STEPS.map((step, index) => {
+            const number = index + 1;
+            const done = activeStep >= number;
+            const current = activeStep === number;
 
             return (
               <div
-                key={item.step}
+                key={step}
                 className={`wh-flow-step ${
-                  isDone
-                    ? 'is-done'
-                    : isCurrent
-                      ? isAlert
-                        ? 'is-alert'
-                        : 'is-active'
-                      : ''
+                  done ? 'is-done' : current ? 'is-active' : ''
                 }`}
               >
-                <span className="wh-flow-step-num">Stage 0{item.step}</span>
-                <span className="wh-flow-step-title">{item.title}</span>
-                <p style={{ fontSize: 11.5, color: '#475569', marginTop: 2 }}>
-                  {item.detail}
-                </p>
+                <span className="wh-flow-step-num">
+                  Stage 0{number}
+                </span>
+
+                <span className="wh-flow-step-title">
+                  {step}
+                </span>
               </div>
             );
           })}
@@ -155,34 +228,48 @@ export default function FailureRecoveryView({
 
         <div
           style={{
-            display: 'flex',
-            flexWrap: 'wrap',
-            alignItems: 'center',
-            gap: 12,
-            padding: '12px 14px',
+            padding: '13px 15px',
+            marginTop: 16,
             borderRadius: 10,
-            background: amr02Failed ? '#fef2f2' : '#f8fafc',
-            border: amr02Failed ? '1px solid #fecaca' : '1px solid #e2e8f0',
+            background: error
+              ? '#fef2f2'
+              : result
+                ? '#ecfdf5'
+                : '#f8fafc',
+            border: `1px solid ${
+              error
+                ? '#fecaca'
+                : result
+                  ? '#a7f3d0'
+                  : '#e2e8f0'
+            }`,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
             fontSize: 13.5,
           }}
         >
-          {amr02Failed ? (
+          {error ? (
             <>
               <AlertOctagon size={18} color="#dc2626" />
+              <span>{error}</span>
+            </>
+          ) : result ? (
+            <>
+              <CheckCircle2 size={18} color="#059669" />
               <span>
-                <strong>Live Mock State:</strong> AMR-02 is marked{' '}
-                <strong>Failed</strong>.{' '}
-                {activeStep === 6
-                  ? 'Task TSK-409 (ORD-9043) has been automatically reassigned to AMR-03!'
-                  : 'Self-healing negotiation is currently executing...'}
+                Backend recovery completed.{' '}
+                {recoveryWinner
+                  ? `Task reassigned to ${recoveryWinner}.`
+                  : 'Check the task and AMR status for the updated assignment.'}
               </span>
             </>
           ) : (
             <>
-              <CheckCircle2 size={18} color="#059669" />
+              <ShieldAlert size={18} color="#64748b" />
               <span>
-                Click <strong>Simulate AMR Failure</strong> to watch AMR-02 fail
-                mid-task and see AMR-03 win the automated recovery negotiation.
+                Select an AMR currently handling an active task to test
+                backend failure recovery.
               </span>
             </>
           )}
@@ -192,14 +279,82 @@ export default function FailureRecoveryView({
       <div className="wh-card">
         <div className="wh-card-header">
           <div>
-            <h3 className="wh-card-title">Failure Monitoring &amp; Recovery Log</h3>
+            <h3 className="wh-card-title">Current AMR Status</h3>
             <p className="wh-card-subtitle">
-              Historical and simulated autonomous robot recovery incidents
+              Live robot information from the warehouse backend.
             </p>
           </div>
+        </div>
+
+        <div className="wh-table-wrap">
+          <table className="wh-table">
+            <thead>
+              <tr>
+                <th>AMR</th>
+                <th>Status</th>
+                <th>Battery</th>
+                <th>Workload</th>
+                <th>Assigned Task</th>
+              </tr>
+            </thead>
+
+            <tbody>
+              {amrs.map((amr) => {
+                const robotCode = getAmrCode(amr);
+
+                const task = tasks.find(
+                  (item) =>
+                    getAssignedRobot(item) === robotCode &&
+                    ['Assigned', 'In Progress', 'Picking'].includes(
+                      item.status
+                    )
+                );
+
+                return (
+                  <tr key={robotCode || amr.id}>
+                    <td>
+                      <strong>{robotCode || 'Unknown AMR'}</strong>
+                    </td>
+
+                    <td>{amr.status}</td>
+
+                    <td>
+                      {amr.battery ?? amr.battery_level ?? '—'}%
+                    </td>
+
+                    <td>{amr.workload ?? 0}</td>
+
+                    <td>{task?.taskId || task?.task_number || '—'}</td>
+                  </tr>
+                );
+              })}
+
+              {amrs.length === 0 && (
+                <tr>
+                  <td colSpan="5" style={{ textAlign: 'center', padding: 20 }}>
+                    No AMR data available.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="wh-card">
+        <div className="wh-card-header">
+          <div>
+            <h3 className="wh-card-title">
+              Failure Monitoring &amp; Recovery Log
+            </h3>
+            <p className="wh-card-subtitle">
+              Recorded recovery events.
+            </p>
+          </div>
+
           <span className="wh-badge slate">
             <ShieldAlert size={13} />
-            <span>{incidents.length} recorded events</span>
+            <span>{incidents.length} events</span>
           </span>
         </div>
 
@@ -216,39 +371,55 @@ export default function FailureRecoveryView({
                 <th>Reassigned Robot</th>
               </tr>
             </thead>
+
             <tbody>
-              {incidents.map((inc) => (
-                <tr key={inc.incidentId}>
+              {incidents.map((incident) => (
+                <tr key={incident.incidentId}>
                   <td>
-                    <strong>{inc.incidentId}</strong>
+                    <strong>{incident.incidentId}</strong>
                   </td>
+
                   <td>
-                    <span className="wh-badge red">{inc.failedAmr}</span>
+                    <span className="wh-badge red">
+                      {incident.failedAmr}
+                    </span>
                   </td>
-                  <td>{inc.failureType}</td>
-                  <td>{inc.detectionTime}</td>
-                  <td>{inc.affectedTask}</td>
+
+                  <td>{incident.failureType}</td>
+
+                  <td>{incident.detectionTime}</td>
+
+                  <td>{incident.affectedTask}</td>
+
                   <td>
                     <span
                       className={`wh-badge ${
-                        inc.recoveryStatus === 'Recovered' ? 'green' : 'orange'
+                        incident.recoveryStatus === 'Recovered'
+                          ? 'green'
+                          : 'orange'
                       }`}
                     >
-                      {inc.recoveryStatus}
-                      {inc.recoveryDurationSec
-                        ? ` (${inc.recoveryDurationSec}s)`
-                        : ''}
+                      {incident.recoveryStatus}
                     </span>
                   </td>
-                  <td>
-                    {inc.reassignedRobot ? (
-                      <span className="wh-badge cyan">{inc.reassignedRobot}</span>
-                    ) : (
-                      <span style={{ color: '#94a3b8' }}>Negotiating...</span>
-                    )}
-                  </td>
+
+                  <td>{incident.reassignedRobot || '—'}</td>
                 </tr>
               ))}
+
+              {incidents.length === 0 && (
+                <tr>
+                  <td
+                    colSpan="7"
+                    style={{
+                      textAlign: 'center',
+                      padding: 20,
+                    }}
+                  >
+                    No recovery incidents recorded in this session.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

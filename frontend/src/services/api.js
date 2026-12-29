@@ -1,9 +1,12 @@
-const API_BASE_URL =
+
+export const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL || 'http://localhost:5001/api';
 
 async function parseJsonSafely(response) {
   const text = await response.text();
+
   if (!text) return null;
+
   try {
     return JSON.parse(text);
   } catch {
@@ -11,37 +14,52 @@ async function parseJsonSafely(response) {
   }
 }
 
-export async function fetchHealth(signal) {
-  const response = await fetch(`${API_BASE_URL}/health`, { signal });
-  if (!response.ok) {
-    throw new Error(`Health check failed (${response.status})`);
-  }
-  return response.json();
-}
+async function apiRequest(endpoint, options = {}) {
+  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...options.headers,
+    },
+  });
 
-export async function fetchProducts({ search = '', category = '', signal } = {}) {
-  const params = new URLSearchParams();
-  const trimmedSearch = search.trim();
-  const trimmedCategory = category.trim();
-
-  if (trimmedSearch) {
-    params.set('search', trimmedSearch);
-  }
-  if (trimmedCategory) {
-    params.set('category', trimmedCategory);
-  }
-
-  const queryString = params.toString();
-  const url = `${API_BASE_URL}/products${queryString ? `?${queryString}` : ''}`;
-
-  const response = await fetch(url, { signal });
   const data = await parseJsonSafely(response);
 
   if (!response.ok) {
     throw new Error(
-      data?.error || `Failed to load products (HTTP ${response.status})`
+      data?.error ||
+        data?.message ||
+        `API request failed: ${endpoint} (HTTP ${response.status})`
     );
   }
+
+  return data;
+}
+
+// CUSTOMER STOREFRONT APIs
+
+export async function fetchHealth(signal) {
+  return apiRequest('/health', { signal });
+}
+
+export async function fetchProducts({
+  search = '',
+  category = '',
+  signal,
+} = {}) {
+  const params = new URLSearchParams();
+  const trimmedSearch = search.trim();
+  const trimmedCategory = category.trim();
+
+  if (trimmedSearch) params.set('search', trimmedSearch);
+  if (trimmedCategory) params.set('category', trimmedCategory);
+
+  const queryString = params.toString();
+
+  const data = await apiRequest(
+    `/products${queryString ? `?${queryString}` : ''}`,
+    { signal }
+  );
 
   return {
     count: typeof data?.count === 'number' ? data.count : 0,
@@ -50,69 +68,24 @@ export async function fetchProducts({ search = '', category = '', signal } = {})
 }
 
 export async function fetchCategories({ signal } = {}) {
-  const response = await fetch(`${API_BASE_URL}/categories`, { signal });
-  const data = await parseJsonSafely(response);
-
-  if (!response.ok) {
-    throw new Error(
-      data?.error || `Failed to load categories (HTTP ${response.status})`
-    );
-  }
+  const data = await apiRequest('/categories', { signal });
 
   if (!Array.isArray(data)) return [];
+
   return data
     .map((item) => item?.category)
-    .filter((cat) => typeof cat === 'string' && cat.trim().length > 0);
+    .filter((category) => typeof category === 'string' && category.trim());
 }
 
 export async function fetchProductById(id, { signal } = {}) {
-  const response = await fetch(`${API_BASE_URL}/products/${id}`, { signal });
-  const data = await parseJsonSafely(response);
-
-  if (!response.ok) {
-    throw new Error(
-      data?.error || `Failed to load product details (HTTP ${response.status})`
-    );
-  }
-
-  return data;
+  return apiRequest(`/products/${encodeURIComponent(id)}`, { signal });
 }
 
-/**
- * Prepared checkout integration for the Express backend.
- * Does NOT invent a backend success response: if POST /api/orders is not yet
- * implemented (404 / 405 / 501), returns `{ outcome: 'endpoint_unavailable' }`
- * so the UI can display an explicit local preview placeholder.
- */
 export async function submitOrder(orderPayload) {
-  const response = await fetch(`${API_BASE_URL}/orders`, {
+  const data = await apiRequest('/orders', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
     body: JSON.stringify(orderPayload),
   });
-
-  const data = await parseJsonSafely(response);
-
-  if (
-    response.status === 404 ||
-    response.status === 405 ||
-    response.status === 501
-  ) {
-    return {
-      outcome: 'endpoint_unavailable',
-      status: response.status,
-      message:
-        'The backend checkout endpoint (POST /api/orders) is not yet configured.',
-    };
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      data?.error || `Order submission failed (HTTP ${response.status})`
-    );
-  }
 
   return {
     outcome: 'created',
@@ -120,4 +93,78 @@ export async function submitOrder(orderPayload) {
   };
 }
 
-export { API_BASE_URL };
+// WAREHOUSE DATA APIs
+
+export async function fetchWarehouseOrders({ signal } = {}) {
+  const data = await apiRequest('/orders', { signal });
+  return Array.isArray(data?.orders) ? data.orders : [];
+}
+
+export async function fetchWarehouseOrderById(id, { signal } = {}) {
+  return apiRequest(`/orders/${encodeURIComponent(id)}`, { signal });
+}
+
+export async function fetchInventory({ signal } = {}) {
+  const data = await apiRequest('/inventory', { signal });
+  return Array.isArray(data?.inventory) ? data.inventory : [];
+}
+
+export async function fetchInventoryBatches({ signal } = {}) {
+  const data = await apiRequest('/inventory/batches', { signal });
+  return Array.isArray(data?.batches) ? data.batches : [];
+}
+
+export async function fetchPickingTasks({ signal } = {}) {
+  const data = await apiRequest('/picking-tasks', { signal });
+  return Array.isArray(data?.tasks) ? data.tasks : [];
+}
+
+export async function fetchAmrs({ signal } = {}) {
+  const data = await apiRequest('/amrs', { signal });
+  return Array.isArray(data?.robots) ? data.robots : [];
+}
+
+// AMR NEGOTIATION APIs
+
+
+export async function fetchAmrBids(taskId, { signal } = {}) {
+  const data = await apiRequest(
+    `/amrs/bids/${encodeURIComponent(taskId)}`,
+    { signal }
+  );
+
+  return {
+    count: data?.count || 0,
+    bids: Array.isArray(data?.bids) ? data.bids : [],
+  };
+}
+
+
+export async function negotiateAmrTask(taskId) {
+  return apiRequest(`/amrs/negotiate/${encodeURIComponent(taskId)}`, {
+    method: 'POST',
+  });
+}
+
+export async function simulateAmrMovement(robotCode) {
+  return apiRequest(
+    `/amrs/${encodeURIComponent(robotCode)}/simulate`,
+    { method: 'POST' }
+  );
+}
+
+export async function simulateAmrFailure(robotCode, taskId) {
+  return apiRequest(
+    `/amrs/${encodeURIComponent(robotCode)}/fail/${encodeURIComponent(taskId)}`,
+    { method: 'POST' }
+  );
+}
+
+// ORDER STATUS API
+
+export async function updateOrderStatus(orderId, status) {
+  return apiRequest(`/orders/${encodeURIComponent(orderId)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+  });
+}
