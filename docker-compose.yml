@@ -1,0 +1,17 @@
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: ai-edgesync-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ai_edgesync
+      POSTGRES_USER: edgesync
+      POSTGRES_PASSWORD: edgesync123
+    ports:
+      - "5434:5432"
+    volumes:
+      - edgesync_data:/var/lib/postgresql/data
+
+volumes:
+  edgesync_data:
