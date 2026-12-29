@@ -1,122 +1,387 @@
-import { useState } from 'react'
-import heroImg from './assets/hero.png'
-import reactLogo from './assets/react.svg'
-import viteLogo from './assets/vite.svg'
-import './App.css'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, ShoppingBag } from 'lucide-react';
+import {
+  fetchCategories,
+  fetchHealth,
+  fetchProducts,
+} from './services/api';
+import { useCart } from './hooks/useCart';
+import { useOrders } from './hooks/useOrders';
+import Navbar from './components/Navbar';
+import HeroBanner from './components/HeroBanner';
+import SearchFilterBar from './components/SearchFilterBar';
+import ProductGrid from './components/ProductGrid';
+import CategoriesDirectory from './components/CategoriesDirectory';
+import ProductDetailModal from './components/ProductDetailModal';
+import CartDrawer from './components/CartDrawer';
+import CheckoutPage from './components/CheckoutPage';
+import OrderConfirmationPage from './components/OrderConfirmationPage';
+import OrdersPage from './components/OrdersPage';
+import Footer from './components/Footer';
+import './App.css';
 
-function App() {
-  const [count, setCount] = useState(0)
+export default function App() {
+  const [activeView, setActiveView] = useState('home');
+
+  // Filters
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('');
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const requestKey = `${debouncedSearch}::${selectedCategory}::${reloadTick}`;
+
+  // Catalog state (exclusively from PostgreSQL via Express API)
+  const [productsState, setProductsState] = useState({
+    key: '',
+    products: [],
+    error: '',
+  });
+  const [metaState, setMetaState] = useState({
+    tick: -1,
+    categories: [],
+    error: '',
+    backendStatus: 'checking',
+  });
+
+  const products = productsState.products;
+  const productsLoading = productsState.key !== requestKey;
+  const productsError = productsState.error;
+
+  const categories = metaState.categories;
+  const categoriesLoading = metaState.tick !== reloadTick;
+  const categoriesError = metaState.error;
+  const backendStatus = metaState.backendStatus;
+
+  // Modals / Drawers / Confirmation
+  const [selectedProduct, setSelectedProduct] = useState(null);
+  const [isCartOpen, setIsCartOpen] = useState(false);
+  const [latestOrder, setLatestOrder] = useState(null);
+  const [toastMessage, setToastMessage] = useState('');
+
+  const catalogSectionRef = useRef(null);
+  const searchInputRef = useRef(null);
+  const toastTimerRef = useRef(null);
+
+  const {
+    items: cartItems,
+    itemCount: cartCount,
+    subtotal: cartSubtotal,
+    currency: cartCurrency,
+    addItem,
+    updateQuantity,
+    removeItem,
+    clearCart,
+  } = useCart();
+
+  const { orders, addOrder, updateOrderStatus } = useOrders();
+
+  const cartQuantityById = useMemo(() => {
+    const map = {};
+    cartItems.forEach((item) => {
+      map[item.id] = item.quantity;
+    });
+    return map;
+  }, [cartItems]);
+
+  // Debounce search query
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  // Check backend health and load categories on mount / retry
+  useEffect(() => {
+    const controller = new AbortController();
+
+    Promise.allSettled([
+      fetchHealth(controller.signal),
+      fetchCategories({ signal: controller.signal }),
+    ]).then(([healthResult, categoriesResult]) => {
+      if (controller.signal.aborted) return;
+
+      const nextCategories =
+        categoriesResult.status === 'fulfilled' ? categoriesResult.value : [];
+      const nextCatError =
+        categoriesResult.status === 'rejected' &&
+        categoriesResult.reason?.name !== 'AbortError'
+          ? categoriesResult.reason?.message || 'Unable to load categories'
+          : '';
+
+      const nextBackendStatus =
+        healthResult.status === 'fulfilled' ? 'online' : 'offline';
+
+      setMetaState((prev) => ({
+        tick: reloadTick,
+        categories:
+          categoriesResult.status === 'fulfilled'
+            ? nextCategories
+            : prev.categories,
+        error: nextCatError,
+        backendStatus: nextBackendStatus,
+      }));
+    });
+
+    return () => controller.abort();
+  }, [reloadTick]);
+
+  // Fetch products whenever filters or retry tick change
+  useEffect(() => {
+    const controller = new AbortController();
+
+    fetchProducts({
+      search: debouncedSearch,
+      category: selectedCategory,
+      signal: controller.signal,
+    })
+      .then(({ products: rows }) => {
+        setProductsState({
+          key: requestKey,
+          products: rows,
+          error: '',
+        });
+        setMetaState((prev) =>
+          prev.backendStatus === 'online'
+            ? prev
+            : { ...prev, backendStatus: 'online' }
+        );
+      })
+      .catch((err) => {
+        if (err.name !== 'AbortError') {
+          setProductsState({
+            key: requestKey,
+            products: [],
+            error: err.message || 'Failed to fetch products from backend API.',
+          });
+          setMetaState((prev) => ({ ...prev, backendStatus: 'offline' }));
+        }
+      });
+
+    return () => controller.abort();
+  }, [debouncedSearch, selectedCategory, reloadTick, requestKey]);
+
+  const showToast = useCallback((message) => {
+    setToastMessage(message);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      setToastMessage('');
+    }, 2600);
+  }, []);
+
+  const handleAddToCart = useCallback(
+    (product, quantity = 1) => {
+      addItem(product, quantity);
+      showToast(`Added "${product.title}" to cart`);
+    },
+    [addItem, showToast]
+  );
+
+  const handleNavigate = useCallback((view) => {
+    setActiveView(view);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleSelectCategoryAndBrowse = useCallback((categoryName) => {
+    setSelectedCategory(categoryName);
+    setActiveView('products');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  const handleResetFilters = useCallback(() => {
+    setSearchInput('');
+    setDebouncedSearch('');
+    setSelectedCategory('');
+  }, []);
+
+  const handleQuickSearchClick = useCallback(() => {
+    if (activeView !== 'home' && activeView !== 'products') {
+      setActiveView('products');
+    }
+    setTimeout(() => {
+      catalogSectionRef.current?.scrollIntoView({ behavior: 'smooth' });
+      searchInputRef.current?.focus();
+    }, 60);
+  }, [activeView]);
+
+  const handleOrderComplete = useCallback(
+    (orderRecord) => {
+      addOrder(orderRecord);
+      setLatestOrder(orderRecord);
+      clearCart();
+      setActiveView('confirmation');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [addOrder, clearCart]
+  );
+
+  const isCatalogView = activeView === 'home' || activeView === 'products';
 
   return (
-    <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
+    <div className="app-shell">
+      <Navbar
+        activeView={activeView}
+        onNavigate={handleNavigate}
+        cartCount={cartCount}
+        onOpenCart={() => setIsCartOpen(true)}
+        orderCount={orders.length}
+        backendStatus={backendStatus}
+        onQuickSearchClick={handleQuickSearchClick}
+      />
 
-      <div className="ticks"></div>
+      <main className="main-content">
+        {activeView === 'home' && (
+          <HeroBanner
+            totalCategories={categories.length}
+            loadedProductsCount={products.length}
+            onShopNow={() =>
+              catalogSectionRef.current?.scrollIntoView({ behavior: 'smooth' })
+            }
+            onBrowseCategories={() => handleNavigate('categories')}
+          />
+        )}
 
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
+        {isCatalogView && (
+          <section
+            ref={catalogSectionRef}
+            className="catalog-section"
+            aria-label="Product Catalog"
+          >
+            <div className="container">
+              <div className="catalog-section-header">
+                <div>
+                  <span className="section-kicker-plain">
+                    PostgreSQL Live Inventory
+                  </span>
+                  <h2 className="section-heading">
+                    {selectedCategory
+                      ? 'Filtered Catalog'
+                      : activeView === 'products'
+                        ? 'All Products'
+                        : 'Featured Storefront Catalog'}
+                  </h2>
+                </div>
+              </div>
 
-      <div className="ticks"></div>
-      <section id="spacer"></section>
-    </>
-  )
+              <SearchFilterBar
+                searchInput={searchInput}
+                onSearchInputChange={setSearchInput}
+                selectedCategory={selectedCategory}
+                onCategoryChange={setSelectedCategory}
+                categories={categories}
+                categoriesLoading={categoriesLoading}
+                resultCount={products.length}
+                loading={productsLoading}
+                onResetFilters={handleResetFilters}
+                searchInputRef={searchInputRef}
+              />
+
+              <ProductGrid
+                products={products}
+                loading={productsLoading}
+                error={productsError}
+                cartQuantityById={cartQuantityById}
+                onAddToCart={handleAddToCart}
+                onViewDetail={setSelectedProduct}
+                onSelectCategory={handleSelectCategoryAndBrowse}
+                onRetry={() => setReloadTick((t) => t + 1)}
+                onResetFilters={handleResetFilters}
+                hasActiveFilters={Boolean(
+                  debouncedSearch.trim() || selectedCategory
+                )}
+              />
+            </div>
+          </section>
+        )}
+
+        {activeView === 'categories' && (
+          <CategoriesDirectory
+            categories={categories}
+            loading={categoriesLoading}
+            error={categoriesError}
+            onSelectCategory={handleSelectCategoryAndBrowse}
+            onRetry={() => setReloadTick((t) => t + 1)}
+          />
+        )}
+
+        {activeView === 'checkout' && (
+          <CheckoutPage
+            items={cartItems}
+            itemCount={cartCount}
+            subtotal={cartSubtotal}
+            currency={cartCurrency}
+            onBackToShop={() => handleNavigate('products')}
+            onOrderComplete={handleOrderComplete}
+          />
+        )}
+
+        {activeView === 'confirmation' && (
+          <OrderConfirmationPage
+            order={latestOrder}
+            onTrackOrder={() => handleNavigate('orders')}
+            onContinueShopping={() => handleNavigate('products')}
+          />
+        )}
+
+        {activeView === 'orders' && (
+          <OrdersPage
+            orders={orders}
+            onUpdateOrderStatus={updateOrderStatus}
+            onBrowseProducts={() => handleNavigate('products')}
+          />
+        )}
+      </main>
+
+      <Footer onNavigate={handleNavigate} />
+
+      {selectedProduct && (
+        <ProductDetailModal
+          key={selectedProduct.id}
+          product={selectedProduct}
+          cartQuantity={cartQuantityById[selectedProduct.id] || 0}
+          onClose={() => setSelectedProduct(null)}
+          onAddToCart={handleAddToCart}
+          onBuyNow={() => handleNavigate('checkout')}
+          onSelectCategory={handleSelectCategoryAndBrowse}
+        />
+      )}
+
+      <CartDrawer
+        isOpen={isCartOpen}
+        items={cartItems}
+        itemCount={cartCount}
+        subtotal={cartSubtotal}
+        currency={cartCurrency}
+        onClose={() => setIsCartOpen(false)}
+        onUpdateQuantity={updateQuantity}
+        onRemoveItem={removeItem}
+        onClearCart={clearCart}
+        onCheckout={() => {
+          setIsCartOpen(false);
+          handleNavigate('checkout');
+        }}
+      />
+
+      {toastMessage && (
+        <div className="toast-banner" role="status" aria-live="polite">
+          <CheckCircle2 size={17} className="text-teal shrink-0" />
+          <span className="toast-text">{toastMessage}</span>
+          <button
+            type="button"
+            className="toast-cart-link"
+            onClick={() => {
+              setToastMessage('');
+              setIsCartOpen(true);
+            }}
+          >
+            <ShoppingBag size={14} />
+            <span>Cart ({cartCount})</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
 }
-
-export default App

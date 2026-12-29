@@ -1,7 +1,12 @@
 
-# Dependencies
+# Node.js dependencies
 node_modules/
 **/node_modules/
+
+# Python virtual environments
+.venv/
+venv/
+env/
 
 # Environment variables and secrets
 .env
@@ -19,27 +24,28 @@ npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
 
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Dataset files
+datasets/
+*.csv
+*.jsonl
+*.parquet
+
+# Database backups
+*.sql.gz
+*.dump
+
 # OS files
 .DS_Store
 Thumbs.db
 
-# IDE
+# IDE settings
 .vscode/
 .idea/
 
 # Temporary files
 *.tmp
 *.swp
-
-# Python cache (for future AMR agents)
-__pycache__/
-*.py[cod]
-
-# Dataset files (avoid committing large datasets)
-datasets/
-*.csv
-*.jsonl
-
-# Local database backups
-*.sql.gz
-*.dump
